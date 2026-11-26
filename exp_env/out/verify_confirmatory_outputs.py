@@ -47,7 +47,13 @@ def main() -> int:
     runner.verify_frozen_inputs()
     progress_path = results / "progress.json"
     progress = json.loads(progress_path.read_text(encoding="utf-8"))
-    expected = expected_combinations(("lolo", "lodo"))
+    requested = set(progress.get("requested", []))
+    requested_protocols = tuple(sorted({key.split("|", 1)[0] for key in requested}))
+    if not requested_protocols or not set(requested_protocols) <= {"lolo", "lodo"}:
+        raise AssertionError(f"invalid protocols in progress: {requested_protocols}")
+    expected = expected_combinations(requested_protocols)
+    if requested != expected:
+        raise AssertionError("progress requested combinations do not match protocol/method/ablation grid")
     completed = set(progress.get("completed", []))
     unknown = completed - expected
     if unknown:
