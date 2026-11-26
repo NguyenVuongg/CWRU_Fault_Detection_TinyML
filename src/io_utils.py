@@ -32,7 +32,7 @@ FILE_SAMPLE_RATE_OVERRIDES_HZ = {
     # Cảnh báo DURATION_UNEXPECTED_AT_RESOLVED_FS là chủ ý (không bị scope filter loại).
     "97_Normal_0.mat": 48000.0,
 }
-MANIFEST_SCHEMA_VERSION = 3
+MANIFEST_SCHEMA_VERSION = 4
 
 def select_de_key(mat, filepath) -> str:
     """Chọn biến '*_DE_time' thuộc ĐÚNG file này.
@@ -475,7 +475,44 @@ def apply_scope_filter(manifest: pd.DataFrame,
         exclude_mask = exclude_mask | kw_mask
 
     kept = df.loc[~exclude_mask].reset_index(drop=True)
+    kept = add_physical_defect_id(kept)
     return kept
+
+
+def add_physical_defect_id(manifest: pd.DataFrame) -> pd.DataFrame:
+    """Attach a stable defect-family key; Normal uses one recording per key.
+
+    Fault keys follow (4-class label, seeded diameter, OR position). Normal
+    recordings have no defect geometry, so each source file is its own group.
+    """
+    required = {"label", "fault_diameter_mils", "or_position"}
+    missing = required - set(manifest.columns)
+    if missing:
+        raise ValueError(f"Manifest thiếu cột tạo physical_defect_id: {sorted(missing)}")
+    out = manifest.copy()
+    if "file_id" in out.columns:
+        file_ids = out["file_id"].astype(str)
+    elif "file_path" in out.columns:
+        file_ids = out["file_path"].map(lambda value: Path(str(value)).stem)
+    else:
+        raise ValueError("Manifest cần file_id hoặc file_path cho physical_defect_id.")
+
+    ids = []
+    for label, diameter, position, file_id in zip(
+        out["label"], out["fault_diameter_mils"], out["or_position"], file_ids
+    ):
+        label = str(label).strip()
+        if label == "Normal":
+            ids.append(f"Normal|{file_id}")
+            continue
+        if pd.isna(diameter):
+            raise ValueError(f"Thiếu fault_diameter_mils cho {label} file {file_id}.")
+        diameter_value = float(diameter)
+        diameter_text = str(int(diameter_value)) if diameter_value.is_integer() else str(diameter_value)
+        position_text = "NA" if pd.isna(position) or not str(position).strip() else str(position).strip()
+        ids.append(f"{label}|{diameter_text}|{position_text}")
+    out["physical_defect_id"] = ids
+    return out
 
 
 def build_manifest(data_root: Path) -> pd.DataFrame:
@@ -492,5 +529,6 @@ def build_manifest(data_root: Path) -> pd.DataFrame:
         rows.append({"file_path": str(resolved_fp), **meta, **content})
 
     manifest = run_sanity_checks(pd.DataFrame(rows))
+    manifest = add_physical_defect_id(manifest)
     manifest["manifest_schema_version"] = MANIFEST_SCHEMA_VERSION
     return manifest
