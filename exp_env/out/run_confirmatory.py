@@ -84,6 +84,8 @@ def main() -> int:
     parser.add_argument("--output-root", default=DEFAULT_OUTPUT.as_posix())
     parser.add_argument("--seeds", nargs="+", type=int, default=SEED_SET)
     parser.add_argument("--protocols", nargs="+", choices=("lolo", "lodo"), default=("lolo", "lodo"))
+    parser.add_argument("--variants", nargs="+", choices=tuple(GROUPS), default=tuple(GROUPS))
+    parser.add_argument("--methods", nargs="+", choices=tuple(METHODS), default=tuple(METHODS))
     parser.add_argument("--limit-combinations", type=int, default=0)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
@@ -107,8 +109,8 @@ def main() -> int:
         raise AssertionError({name: len(cols) for name, cols in variants.items()})
     combos = [(protocol, variant, method)
               for protocol in args.protocols
-              for variant in GROUPS
-              for method in METHODS]
+              for variant in args.variants
+              for method in args.methods]
     if args.limit_combinations:
         combos = combos[:args.limit_combinations]
     if args.dry_run:

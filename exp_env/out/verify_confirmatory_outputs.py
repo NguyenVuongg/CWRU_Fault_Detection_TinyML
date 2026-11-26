@@ -39,6 +39,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--results", default=runner.DEFAULT_OUTPUT.as_posix())
     parser.add_argument("--allow-incomplete", action="store_true")
+    parser.add_argument("--allow-subset", action="store_true")
     args = parser.parse_args()
     results = Path(args.results)
     if not results.is_absolute():
@@ -51,9 +52,12 @@ def main() -> int:
     requested_protocols = tuple(sorted({key.split("|", 1)[0] for key in requested}))
     if not requested_protocols or not set(requested_protocols) <= {"lolo", "lodo"}:
         raise AssertionError(f"invalid protocols in progress: {requested_protocols}")
-    expected = expected_combinations(requested_protocols)
-    if requested != expected:
-        raise AssertionError("progress requested combinations do not match protocol/method/ablation grid")
+    full_grid = expected_combinations(requested_protocols)
+    if not requested <= full_grid:
+        raise AssertionError("progress requests combinations outside protocol/method/ablation grid")
+    if not args.allow_subset and requested != full_grid:
+        raise AssertionError("requested combinations are a subset; pass --allow-subset to audit a partition")
+    expected = requested
     completed = set(progress.get("completed", []))
     unknown = completed - expected
     if unknown:
