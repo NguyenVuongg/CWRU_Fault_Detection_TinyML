@@ -215,14 +215,17 @@ def _file_level_labels(y_true, y_pred, file_ids):
     return uniq, ft, fp
 
 
-def _metric(ft, fp, metric: str) -> float:
+def _metric(ft, fp, metric: str, labels=tuple(range(4))) -> float:
     if metric == "accuracy":
         return float(accuracy_score(ft, fp))
-    return float(f1_score(ft, fp, average="macro", zero_division=0))
+    return float(f1_score(
+        ft, fp, labels=list(labels), average="macro", zero_division=0,
+    ))
 
 
 def bootstrap_ci_by_file(y_true, y_pred, file_ids, *, metric: str = "f1_macro",
-                         seed: int = 42, n_boot: int = 2000, alpha: float = 0.05):
+                         seed: int = 42, n_boot: int = 2000, alpha: float = 0.05,
+                         labels=tuple(range(4))):
     """CI bootstrap THEO FILE (mục 6 README: 'không tính std trên cửa sổ').
     Nhận mảng y_true/y_pred/file_ids cùng độ dài (mức cửa sổ), gộp theo đa số
     cửa sổ/file rồi bootstrap resample FILE. point_estimate tính trên mẫu gốc."""
@@ -233,10 +236,10 @@ def bootstrap_ci_by_file(y_true, y_pred, file_ids, *, metric: str = "f1_macro",
     boot = np.empty(n_boot)
     for b in range(n_boot):
         idx = rng.integers(0, n_files, size=n_files)
-        boot[b] = _metric(ft[idx], fp[idx], metric)
+        boot[b] = _metric(ft[idx], fp[idx], metric, labels=labels)
 
     lo, hi = np.percentile(boot, [100 * alpha / 2, 100 * (1 - alpha / 2)])
-    return {"point_estimate": float(_metric(ft, fp, metric)),
+    return {"point_estimate": float(_metric(ft, fp, metric, labels=labels)),
             "ci_lo": float(lo), "ci_hi": float(hi),
             "n_files": n_files, "n_boot": n_boot}
     

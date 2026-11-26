@@ -109,13 +109,16 @@ def load_and_audit_feature_tables(
     table_paths: dict[str, str] = {}
     for method in methods:
         df, path = load_feature_table(features_dir, feature_files[method])
-        required = [group_col, label_col, strat_col, "window_idx"]
+        required = [group_col, label_col, strat_col, "window_idx", "physical_defect_id"]
         missing = [column for column in required if column not in df.columns]
         if missing:
             raise ValueError(f"{method}: thiếu cột bắt buộc {missing}.")
         df[group_col] = df[group_col].astype(str)
         df[label_col] = df[label_col].astype(str)
         df[strat_col] = df[strat_col].astype(str)
+        if df["physical_defect_id"].isna().any():
+            raise ValueError(f"{method}: physical_defect_id chứa giá trị thiếu; build lại manifest/feature table.")
+        df["physical_defect_id"] = df["physical_defect_id"].astype(str)
         feature_tables[method] = df.sort_values([group_col, "window_idx"]).reset_index(drop=True)
         table_paths[method] = path
 
@@ -140,6 +143,7 @@ def load_and_audit_feature_tables(
     }
     shared_meta_cols = [
         group_col, "window_idx", "start_idx", label_col, strat_col,
+        "physical_defect_id",
         "load_hp", "fault_diameter_mils", "rpm", "rpm_source",
     ]
     for method, df in feature_tables.items():
@@ -502,6 +506,8 @@ def aggregate_file_predictions(
             "y_true": truths[0],
             "y_pred": class_names[int(np.argmax(mean_probability))],
             "n_windows": int(len(indices)),
+            **({"physical_defect_id": str(test_df["physical_defect_id"].iloc[indices[0]])}
+               if "physical_defect_id" in test_df.columns else {}),
             **{f"p_{class_name}": float(mean_probability[i])
                for i, class_name in enumerate(class_names)},
         })
@@ -521,11 +527,18 @@ def _fit_one_fold(
     mlp_kwargs: Mapping[str, Any],
     use_class_weight: bool,
     label_col: str = "label",
+    feature_mask: Sequence[str] = (),
 ):
     import tensorflow as tf
 
     scaler = StandardScaler()
     x_train = scaler.fit_transform(train_df[list(feature_cols)].to_numpy(dtype=np.float32))
+    feature_positions = {name: idx for idx, name in enumerate(feature_cols)}
+    unknown_mask = set(feature_mask) - set(feature_positions)
+    if unknown_mask:
+        raise ValueError(f"feature_mask chứa cột ngoài feature_cols: {sorted(unknown_mask)}")
+    if feature_mask:
+        x_train[:, [feature_positions[name] for name in feature_mask]] = 0.0
     y_series = train_df[label_col].astype(str).map(class_to_id)
     if bool(y_series.isna().any()):
         unknown = sorted(train_df.loc[y_series.isna(), label_col].astype(str).unique())
@@ -566,11 +579,13 @@ def run_cross_validation(
     keep_state: bool = False,
     group_col: str = "file_id",
     label_col: str = "label",
+    feature_mask: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Run grouped CV for one DSP method; all preprocessing is fit on Train only."""
     import tensorflow as tf
 
     rows: list[dict[str, Any]] = []
+    window_rows: list[dict[str, Any]] = []
     curve_rows: list[dict[str, Any]] = []
     fold_state: dict[tuple[str, int, int], tuple[list[np.ndarray], StandardScaler]] = {}
     start_time = time.time()
@@ -590,7 +605,7 @@ def run_cross_validation(
             model, scaler, history = _fit_one_fold(
                 train_df, feature_cols, int(seed), fold_id, class_names, class_to_id,
                 epochs, batch_size, learning_rate, mlp_kwargs, use_class_weight,
-                label_col=label_col,
+                label_col=label_col, feature_mask=feature_mask,
             )
             losses = history.get("loss", [])
             accuracies = history.get("accuracy", [np.nan] * len(losses))
@@ -606,7 +621,25 @@ def run_cross_validation(
                 })
 
             x_test = scaler.transform(test_df[list(feature_cols)].to_numpy(dtype=np.float32))
+            if feature_mask:
+                positions = [feature_cols.index(name) for name in feature_mask]
+                x_test[:, positions] = 0.0
             probabilities = model.predict(x_test, verbose=0)
+            for row_idx, (_, row) in enumerate(test_df.iterrows()):
+                window_rows.append({
+                    "file_id": str(row[group_col]),
+                    "window_idx": int(row["window_idx"]),
+                    "y_true": str(row[label_col]),
+                    "y_pred": str(class_names[int(np.argmax(probabilities[row_idx]))]),
+                    **({"physical_defect_id": str(row["physical_defect_id"])}
+                       if "physical_defect_id" in test_df.columns else {}),
+                    **{f"p_{name}": float(probabilities[row_idx, class_idx])
+                       for class_idx, name in enumerate(class_names)},
+                    "method": method,
+                    "variant": variant,
+                    "seed": int(seed),
+                    "fold": fold_id,
+                })
             for row in aggregate_file_predictions(test_df, probabilities, class_names,
                                                   group_col=group_col, label_col=label_col):
                 row.update(method=method, variant=variant, seed=int(seed), fold=fold_id)
@@ -622,6 +655,7 @@ def run_cross_validation(
     tf.keras.backend.clear_session()
     return {
         "predictions": pd.DataFrame(rows),
+        "window_predictions": pd.DataFrame(window_rows),
         "fold_state": fold_state,
         "learning_curves": curve_rows,
         "elapsed_seconds": time.time() - start_time,
@@ -743,18 +777,18 @@ def accuracy_from_cm(confusion: np.ndarray) -> np.ndarray:
 
 
 def macro_f1_from_cm(confusion: np.ndarray) -> np.ndarray:
+    """Macro-F1 over every class encoded in the confusion matrix.
+
+    Classes absent from both truth and prediction contribute zero, matching
+    sklearn f1_score(labels=range(n_classes), average='macro', zero_division=0).
+    """
     confusion = np.asarray(confusion)
     tp = np.diagonal(confusion, axis1=-2, axis2=-1).astype(float)
     fp = confusion.sum(axis=-2) - tp
     fn = confusion.sum(axis=-1) - tp
     denominator = 2 * tp + fp + fn
-    present = (confusion.sum(axis=-1) + confusion.sum(axis=-2)) > 0
     f1 = np.divide(2 * tp, denominator, out=np.zeros_like(tp), where=denominator > 0)
-    n_present = present.sum(axis=-1)
-    return np.divide(
-        (f1 * present).sum(axis=-1), n_present,
-        out=np.full_like(n_present, np.nan, dtype=float), where=n_present > 0,
-    )
+    return f1.mean(axis=-1)
 
 
 def bootstrap_stats(
