@@ -1,0 +1,110 @@
+{
+  "created": "2026-11-20 22:40:58",
+  "versions": {
+    "python": "3.11.9",
+    "numpy": "1.26.4",
+    "pandas": "3.0.3",
+    "sklearn": "1.9.0",
+    "tensorflow": "2.15.0"
+  },
+  "protocol": {
+    "K": 4,
+    "seeds": [
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51
+    ],
+    "fold_source": "manifest_with_folds.csv",
+    "stratify_col": "class_label",
+    "label_col": "label",
+    "group_col": "file_id",
+    "methods": [
+      "hybrid",
+      "hilbert_offline",
+      "hilbert_block"
+    ],
+    "primary_method": "hybrid",
+    "classification_reference": "hilbert_offline",
+    "method_comparisons": [
+      [
+        "hybrid",
+        "hilbert_offline"
+      ],
+      [
+        "hilbert_block",
+        "hilbert_offline"
+      ]
+    ]
+  },
+  "model": {
+    "epochs": 40,
+    "batch_size": 32,
+    "learning_rate": 0.001,
+    "mlp_kwargs": {
+      "hidden_units": [
+        32,
+        16
+      ],
+      "dropout_rate": 0.1,
+      "l2_reg": 0.0001
+    },
+    "use_class_weight": false,
+    "validation": "none",
+    "early_stopping": false
+  },
+  "bootstrap": {
+    "n_boot": 2000,
+    "seed": 20240,
+    "alpha": 0.05,
+    "unit": "file",
+    "noninferiority_margin": null
+  },
+  "ablation": {
+    "run": true,
+    "seeds": [
+      42,
+      43,
+      44
+    ]
+  },
+  "dsp": {
+    "band_hz": [
+      2300.0,
+      3800.0
+    ],
+    "lp_cutoff_hz": 750.0,
+    "bandpass_order": 4,
+    "lowpass_order": 2,
+    "target_fs_hz": 12000,
+    "hilbert_block_kwargs": {
+      "block_size": 2048,
+      "float32": true,
+      "align_delay": true
+    }
+  },
+  "tables": {
+    "hybrid": {
+      "path": "notebooks/giai_doan_1_tien_xu_ly/outputs/tables/features_mlp_hybrid.parquet",
+      "sha256": "ef599ac07dd7df700dfb31042677282d0f7a5059010aa4165dc5560b3f49c4c7"
+    },
+    "hilbert_offline": {
+      "path": "notebooks/giai_doan_1_tien_xu_ly/outputs/tables/features_mlp_hilbert.parquet",
+      "sha256": "6c25c572c7d5d6d41d46dbb32aa798554e908513cf6c40eff2bfbe4b8a02b8f8"
+    },
+    "hilbert_block": {
+      "path": "notebooks/giai_doan_1_tien_xu_ly/outputs/tables/features_mlp_hilbert_block.parquet",
+      "sha256": "2f5621553cc130f4889e9be6f5a74036a8f28b0e6eafe70d938b9fd3aaac1d01"
+    }
+  },
+  "n_files": 40,
+  "n_windows": 4563,
+  "cv_minutes": 11.75,
+  "source_config_sha256": "1eab0f113458830e53867ec78cd78250be976e9998ba9c0264873596251b3420"
+}
