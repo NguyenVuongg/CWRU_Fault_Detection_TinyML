@@ -17,7 +17,6 @@ import pandas as pd
 import tensorflow as tf
 
 from tensorflow.keras import Model, Input, layers, optimizers, regularizers
-from sklearn.metrics import accuracy_score, f1_score
 
 from .config import CLASSES_4, CLASSES_10, CLASSES_BY_SCHEME, CLASS_SCHEME_DEFAULT
 
@@ -25,7 +24,6 @@ N_CLASSES_4 = len(CLASSES_4)
 N_CLASSES_10 = len(CLASSES_10)
 N_CLASSES_DEFAULT = len(CLASSES_BY_SCHEME[CLASS_SCHEME_DEFAULT])
 PRIMARY_FEATURE_COUNT = 28
-
 
 # ============================================================================
 # MLP
@@ -88,7 +86,6 @@ def build_mlp(
     outputs = layers.Dense(n_classes, activation="softmax", name="output")(x)
     return Model(inputs, outputs, name=name)
 
-
 def build_primary_mlp(n_classes: int = N_CLASSES_DEFAULT, **kwargs) -> Model:
     """MLP chính: mặc định 28 đặc trưng đã Z-score bằng thống kê Train của fold.
 
@@ -103,7 +100,6 @@ def build_primary_mlp(n_classes: int = N_CLASSES_DEFAULT, **kwargs) -> Model:
         warn_if_unscaled=False,
         **kwargs,
     )
-
 
 def build_linear_baseline(input_dim: int = PRIMARY_FEATURE_COUNT,
                           n_classes: int = N_CLASSES_DEFAULT,
@@ -127,7 +123,6 @@ def build_linear_baseline(input_dim: int = PRIMARY_FEATURE_COUNT,
     )(x)
     return Model(inputs, outputs, name=name)
 
-
 # ============================================================================
 # Compile / tiện ích huấn luyện
 # ============================================================================
@@ -146,7 +141,6 @@ def make_sparse_macro_f1(n_classes: int, name: str = "f1_macro"):
             return super().update_state(y_true, y_pred, sample_weight)
 
     return SparseMacroF1(average="macro", name=name)
-
 
 def compile_classifier(model: Model, learning_rate: float = 1e-3,
                        n_classes: int | None = None) -> Model:
@@ -167,7 +161,6 @@ def compile_classifier(model: Model, learning_rate: float = 1e-3,
         metrics=metric_list,
     )
     return model
-
 
 def compute_class_weights(y_train, n_classes: int | None = None) -> dict:
     """Class weight 'balanced' tính CHỈ từ nhãn Train của fold hiện tại.
@@ -192,7 +185,7 @@ def count_params(model: Model) -> dict:
             "total_params": trainable + non_trainable}
 
 # ============================================================================
-# Hàm bổ trợ cho giao thức đánh giá (mục 6, README) — chuẩn hóa + CI bootstrap
+# Hàm bổ trợ cho giao thức đánh giá — chuẩn hóa theo thống kê Train
 # ============================================================================
 def compute_norm_stats(train_df: pd.DataFrame, feature_cols: list):
     """Mean/variance CHỈ từ Train của fold hiện tại — không tính trên toàn bộ bảng.
@@ -202,49 +195,8 @@ def compute_norm_stats(train_df: pd.DataFrame, feature_cols: list):
     var = np.maximum(X.var(axis=0), 1e-12)  # chặn variance=0 làm Normalization chia 0
     return mean.astype(np.float32), var.astype(np.float32)
 
-
-def _file_level_labels(y_true, y_pred, file_ids):
-    """Gộp nhãn cửa sổ -> nhãn file theo đa số cửa sổ/file."""
-    file_true, file_pred = {}, {}
-    for fid, yt, yp in zip(np.asarray(file_ids), y_true, y_pred):
-        file_true.setdefault(fid, []).append(int(yt))
-        file_pred.setdefault(fid, []).append(int(yp))
-    uniq = np.array(sorted(file_true))
-    ft = np.array([np.bincount(file_true[f]).argmax() for f in uniq])
-    fp = np.array([np.bincount(file_pred[f]).argmax() for f in uniq])
-    return uniq, ft, fp
-
-
-def _metric(ft, fp, metric: str, labels=tuple(range(4))) -> float:
-    if metric == "accuracy":
-        return float(accuracy_score(ft, fp))
-    return float(f1_score(
-        ft, fp, labels=list(labels), average="macro", zero_division=0,
-    ))
-
-
-def bootstrap_ci_by_file(y_true, y_pred, file_ids, *, metric: str = "f1_macro",
-                         seed: int = 42, n_boot: int = 2000, alpha: float = 0.05,
-                         labels=tuple(range(4))):
-    """CI bootstrap THEO FILE (mục 6 README: 'không tính std trên cửa sổ').
-    Nhận mảng y_true/y_pred/file_ids cùng độ dài (mức cửa sổ), gộp theo đa số
-    cửa sổ/file rồi bootstrap resample FILE. point_estimate tính trên mẫu gốc."""
-    uniq, ft, fp = _file_level_labels(y_true, y_pred, file_ids)
-    n_files = len(uniq)
-
-    rng = np.random.default_rng(seed)
-    boot = np.empty(n_boot)
-    for b in range(n_boot):
-        idx = rng.integers(0, n_files, size=n_files)
-        boot[b] = _metric(ft[idx], fp[idx], metric, labels=labels)
-
-    lo, hi = np.percentile(boot, [100 * alpha / 2, 100 * (1 - alpha / 2)])
-    return {"point_estimate": float(_metric(ft, fp, metric, labels=labels)),
-            "ci_lo": float(lo), "ci_hi": float(hi),
-            "n_files": n_files, "n_boot": n_boot}
     
     
-
 
 def export_for_stm32cubeai(
     model: Model,

@@ -5,15 +5,8 @@
 #  đã kiểm tra bằng cách chạy thật, không ảnh hưởng kết quả.)
 """Reusable utilities for the three-method MLP experiment.
 
-This module contains data loading/auditing, file-level grouped CV, model
-training, metrics/bootstrap, SNR robustness and parity-check helpers.
-The notebook should contain only experiment configuration, calls to these
-functions, result display and plotting.
-
-Metrics kept by the notebook: file-level Accuracy and Macro-F1 (mean/std over
-seeds, bootstrap CI by file, paired deltas), training loss/accuracy curves and
-the feature-group ablation. The SNR sweep, parity-check and detailed per-class
-helpers below are no longer called by the notebook but are kept for reuse.
+This module contains data loading/auditing, file-grouped CV with window-level
+training, per-seed metrics, training curves, and feature-group ablation.
 """
 from __future__ import annotations
 
@@ -32,7 +25,6 @@ from sklearn.preprocessing import StandardScaler
 
 from . import dsp, features_full, io_utils, models
 
-
 # ---------------------------------------------------------------------------
 # Generic file and table utilities
 # ---------------------------------------------------------------------------
@@ -40,14 +32,12 @@ def file_stem(value: Any) -> str:
     normalized = str(value).replace("\\", "/")
     return os.path.splitext(normalized.rsplit("/", 1)[-1])[0]
 
-
 def sha256_file(path: str | os.PathLike, chunk_size: int = 1 << 20) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as stream:
         for chunk in iter(lambda: stream.read(chunk_size), b""):
             digest.update(chunk)
     return digest.hexdigest()
-
 
 def load_feature_table(features_dir: str | os.PathLike, stem: str) -> tuple[pd.DataFrame, str]:
     """Prefer Parquet; if CSV and Parquet both exist, require numeric parity."""
@@ -82,7 +72,6 @@ def load_feature_table(features_dir: str | os.PathLike, stem: str) -> tuple[pd.D
     if have_parquet:
         return pd.read_parquet(parquet_path), parquet_path
     return pd.read_csv(csv_path), csv_path
-
 
 def load_and_audit_feature_tables(
     features_dir: str | os.PathLike,
@@ -278,7 +267,6 @@ def load_and_audit_feature_tables(
         "duplicate_groups": duplicates,
     }
 
-
 # ---------------------------------------------------------------------------
 # File-level stratified group folds
 # ---------------------------------------------------------------------------
@@ -335,7 +323,6 @@ def _load_manifest_folds(
         }
     return fold_assignments, os.path.basename(path)
 
-
 def _compute_fold_assignment(
     seed: int,
     all_files: Sequence[str],
@@ -351,7 +338,6 @@ def _compute_fold_assignment(
         for idx in test_idx:
             assignments[str(all_files[idx])] = int(fold_idx)
     return assignments
-
 
 def validate_group_folds(
     folds: Mapping[int, Sequence[tuple[Sequence[str], Sequence[str]]]],
@@ -382,7 +368,6 @@ def validate_group_folds(
                     raise AssertionError(
                         f"Seed {seed}: fold Test không có đúng 1 file mỗi lớp chi tiết."
                     )
-
 
 def build_group_folds(
     file_meta: pd.DataFrame,
@@ -474,9 +459,8 @@ def build_group_folds(
         "label_by_file": label_by_file,
     }
 
-
 # ---------------------------------------------------------------------------
-# MLP fitting and file-level predictions
+# Window-level MLP fitting and predictions
 # ---------------------------------------------------------------------------
 def aggregate_file_predictions(
     test_df: pd.DataFrame,
@@ -513,7 +497,6 @@ def aggregate_file_predictions(
         })
     return rows
 
-
 def _fit_one_fold(
     train_df: pd.DataFrame,
     feature_cols: Sequence[str],
@@ -529,6 +512,7 @@ def _fit_one_fold(
     label_col: str = "label",
     feature_mask: Sequence[str] = (),
 ):
+    """Fit the scaler and MLP on one feature row per training window."""
     import tensorflow as tf
 
     scaler = StandardScaler()
@@ -560,7 +544,6 @@ def _fit_one_fold(
     )
     return model, scaler, history.history
 
-
 def run_cross_validation(
     method: str,
     table: pd.DataFrame,
@@ -581,7 +564,7 @@ def run_cross_validation(
     label_col: str = "label",
     feature_mask: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Run grouped CV for one DSP method; all preprocessing is fit on Train only."""
+    """Split by file, fit on train windows, and predict at both levels."""
     import tensorflow as tf
 
     rows: list[dict[str, Any]] = []
@@ -661,7 +644,6 @@ def run_cross_validation(
         "elapsed_seconds": time.time() - start_time,
     }
 
-
 # ---------------------------------------------------------------------------
 # Training loss / accuracy curves
 # ---------------------------------------------------------------------------
@@ -680,7 +662,6 @@ def summarize_learning_curves(
              acc_mean=("accuracy", "mean"), acc_std=("accuracy", "std"))
         .reset_index()
     )
-
 
 def final_epoch_table(
     curves: pd.DataFrame,
@@ -713,34 +694,34 @@ def final_epoch_table(
         })
     return pd.DataFrame(rows)
 
-
 # ---------------------------------------------------------------------------
-# File-level metrics and paired bootstrap
+# File- and window-level metrics
 # ---------------------------------------------------------------------------
-def make_bootstrap_indices(n_files: int, n_boot: int, seed: int) -> np.ndarray:
-    if n_files <= 0 or n_boot <= 0:
-        raise ValueError("n_files và n_boot phải dương.")
-    return np.random.default_rng(seed).integers(0, n_files, size=(n_boot, n_files))
-
 
 def replicate_arrays(
     pred_df: pd.DataFrame,
-    all_files: Sequence[str],
+    all_files: Sequence[str] | pd.MultiIndex,
     class_names: Sequence[str],
     rep_cols: Sequence[str] = ("seed",),
 ) -> tuple[np.ndarray, np.ndarray, list[tuple[Any, ...]]]:
+    """Align each replicate to file IDs or a (file_id, window_idx) index."""
     class_index = {name: i for i, name in enumerate(class_names)}
+    by_window = isinstance(all_files, pd.MultiIndex)
+    sample_index = all_files if by_window else pd.Index(all_files)
+    key_cols = ["file_id", "window_idx"] if by_window else ["file_id"]
     true_replicates, pred_replicates, keys = [], [], []
     if pred_df.empty:
         raise ValueError("Không có dự đoán để tính metric.")
     for key, group in pred_df.groupby(list(rep_cols), sort=True):
         indexed = (
             group.assign(file_id=group["file_id"].astype(str))
-            .set_index("file_id")
-            .reindex(pd.Index(all_files))
+            .set_index(key_cols)
         )
+        if by_window and (len(indexed) != len(sample_index) or not indexed.index.is_unique):
+            raise ValueError(f"Bản sao {key}: số cửa sổ không khớp hoặc có cửa sổ trùng.")
+        indexed = indexed.reindex(sample_index)
         if bool(indexed["y_true"].isna().any()) or bool(indexed["y_pred"].isna().any()):
-            raise ValueError(f"Bản sao {key}: thiếu dự đoán cho một số file.")
+            raise ValueError(f"Bản sao {key}: thiếu dự đoán cho một số mẫu.")
         unknown = (set(indexed["y_true"].astype(str)) | set(indexed["y_pred"].astype(str))) - set(class_index)
         if unknown:
             raise ValueError(f"Bản sao {key}: nhãn không hợp lệ {sorted(unknown)}.")
@@ -749,23 +730,21 @@ def replicate_arrays(
         keys.append(key if isinstance(key, tuple) else (key,))
     return np.asarray(true_replicates), np.asarray(pred_replicates), keys
 
-
 def confusion_counts(true_ids: np.ndarray, pred_ids: np.ndarray, n_classes: int) -> np.ndarray:
-    """T, P: (..., n_files) -> (..., K, K), row=true and col=predicted."""
+    """T, P: (..., n_samples) -> (..., K, K), row=true and col=predicted."""
     true_ids, pred_ids = np.asarray(true_ids), np.asarray(pred_ids)
     if true_ids.shape != pred_ids.shape:
         raise ValueError("true_ids và pred_ids phải cùng shape.")
     if ((true_ids < 0) | (true_ids >= n_classes) | (pred_ids < 0) | (pred_ids >= n_classes)).any():
         raise ValueError("Class id ngoài phạm vi.")
     lead_shape = true_ids.shape[:-1]
-    n_files = true_ids.shape[-1]
+    n_samples = true_ids.shape[-1]
     n_replicates = int(np.prod(lead_shape)) if lead_shape else 1
-    codes = (true_ids * n_classes + pred_ids).reshape(n_replicates, n_files)
+    codes = (true_ids * n_classes + pred_ids).reshape(n_replicates, n_samples)
     offsets = (np.arange(n_replicates) * n_classes * n_classes)[:, None]
     return np.bincount(
         (codes + offsets).ravel(), minlength=n_replicates * n_classes * n_classes
     ).reshape(*lead_shape, n_classes, n_classes)
-
 
 def accuracy_from_cm(confusion: np.ndarray) -> np.ndarray:
     confusion = np.asarray(confusion)
@@ -774,7 +753,6 @@ def accuracy_from_cm(confusion: np.ndarray) -> np.ndarray:
         np.trace(confusion, axis1=-2, axis2=-1), denominator,
         out=np.full_like(denominator, np.nan, dtype=float), where=denominator > 0,
     )
-
 
 def macro_f1_from_cm(confusion: np.ndarray) -> np.ndarray:
     """Macro-F1 over every class encoded in the confusion matrix.
@@ -790,42 +768,18 @@ def macro_f1_from_cm(confusion: np.ndarray) -> np.ndarray:
     f1 = np.divide(2 * tp, denominator, out=np.zeros_like(tp), where=denominator > 0)
     return f1.mean(axis=-1)
 
-
-def bootstrap_stats(
-    true_ids: np.ndarray,
-    pred_ids: np.ndarray,
-    bootstrap_indices: np.ndarray,
-    n_classes: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    confusion = confusion_counts(true_ids[:, bootstrap_indices], pred_ids[:, bootstrap_indices], n_classes)
-    return accuracy_from_cm(confusion).mean(axis=0), macro_f1_from_cm(confusion).mean(axis=0)
-
-
-def percentile_ci(values: np.ndarray, alpha: float = 0.05) -> tuple[float, float]:
-    values = np.asarray(values, dtype=float)
-    if values.size == 0 or not np.isfinite(values).all():
-        raise ValueError("Không thể tính percentile CI từ dữ liệu rỗng hoặc không hữu hạn.")
-    lo, hi = np.percentile(values, [100 * alpha / 2, 100 * (1 - alpha / 2)])
-    return float(lo), float(hi)
-
-
 def summarize_conditions(
     pred_df: pd.DataFrame,
     cond_col: str,
     order: Sequence[str],
-    reference: str,
-    all_files: Sequence[str],
+    all_files: Sequence[str] | pd.MultiIndex,
     class_names: Sequence[str],
-    bootstrap_indices: np.ndarray,
     *,
     rep_cols: Sequence[str] = ("seed",),
-    alpha: float = 0.05,
-    margin: float | None = None,
 ) -> dict[str, Any]:
-    """Summarize conditions; generic delta uses reference minus each other condition."""
+    """Summarize each condition by file or window and report mean and SD across seeds."""
     n_classes = len(class_names)
-    n_files = len(all_files)
-    boots: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    sample_count_col = "n_windows" if isinstance(all_files, pd.MultiIndex) else "n_files"
     confusion_matrices: dict[str, np.ndarray] = {}
     per_seed_rows: list[dict[str, Any]] = []
     summary_rows: list[dict[str, Any]] = []
@@ -836,7 +790,6 @@ def summarize_conditions(
         confusion_per_rep = confusion_counts(true_ids, pred_ids, n_classes)
         accuracy_per_rep = accuracy_from_cm(confusion_per_rep)
         f1_per_rep = macro_f1_from_cm(confusion_per_rep)
-        
         replicate_seed = np.asarray([str(key[0]) for key in keys])
         unique_seeds = np.unique(replicate_seed)
         accuracy_by_seed = np.asarray([accuracy_per_rep[replicate_seed == seed].mean() for seed in unique_seeds])
@@ -848,107 +801,21 @@ def summarize_conditions(
                 "accuracy": float(accuracy), "macro_f1": float(f1),
             })
 
-        boots[condition] = bootstrap_stats(true_ids, pred_ids, bootstrap_indices, n_classes)
         confusion_matrices[condition] = confusion_per_rep.sum(axis=0)
-        accuracy_ci = percentile_ci(boots[condition][0], alpha)
-        f1_ci = percentile_ci(boots[condition][1], alpha)
         summary_rows.append({
             cond_col: condition,
             "accuracy_mean": float(accuracy_by_seed.mean()),
             "accuracy_std_seeds": float(accuracy_by_seed.std(ddof=1)) if len(accuracy_by_seed) > 1 else np.nan,
-            "accuracy_ci_lo": accuracy_ci[0], "accuracy_ci_hi": accuracy_ci[1],
             "macro_f1_mean": float(f1_by_seed.mean()),
             "macro_f1_std_seeds": float(f1_by_seed.std(ddof=1)) if len(f1_by_seed) > 1 else np.nan,
-            "macro_f1_ci_lo": f1_ci[0], "macro_f1_ci_hi": f1_ci[1],
-            "n_files": n_files, "n_seeds": int(len(unique_seeds)),
+            sample_count_col: len(all_files), "n_seeds": int(len(unique_seeds)),
         })
 
-    summary_df = pd.DataFrame(summary_rows)
-    per_seed_df = pd.DataFrame(per_seed_rows)
-    if reference not in set(summary_df[cond_col]):
-        raise ValueError(f"Không tìm thấy reference={reference!r} trong {cond_col}.")
-    reference_row = summary_df[summary_df[cond_col] == reference].iloc[0]
-    delta_rows = []
-    for condition in order:
-        if condition == reference:
-            continue
-        condition_row = summary_df[summary_df[cond_col] == condition].iloc[0]
-        entry: dict[str, Any] = {"reference": reference, "versus": condition}
-        for metric_idx, metric_name in enumerate(("accuracy", "macro_f1")):
-            delta_values = boots[reference][metric_idx] - boots[condition][metric_idx]
-            ci = percentile_ci(delta_values, alpha)
-            entry[f"delta_{metric_name}"] = float(
-                reference_row[f"{metric_name}_mean"] - condition_row[f"{metric_name}_mean"]
-            )
-            entry[f"delta_{metric_name}_ci_lo"], entry[f"delta_{metric_name}_ci_hi"] = ci
-        if margin is not None:
-            entry["non_inferior_accuracy"] = bool(entry["delta_accuracy_ci_lo"] > -margin)
-            entry["non_inferior_macro_f1"] = bool(entry["delta_macro_f1_ci_lo"] > -margin)
-        delta_rows.append(entry)
-
     return {
-        "summary": summary_df,
-        "delta": pd.DataFrame(delta_rows),
-        "per_seed": per_seed_df,
+        "summary": pd.DataFrame(summary_rows),
+        "per_seed": pd.DataFrame(per_seed_rows),
         "cm": confusion_matrices,
     }
-
-
-def paired_method_deltas(
-    pred_df: pd.DataFrame,
-    pairs: Sequence[tuple[str, str]],
-    methods: Sequence[str],
-    all_files: Sequence[str],
-    class_names: Sequence[str],
-    bootstrap_indices: np.ndarray,
-    *,
-    rep_cols: Sequence[str] = ("seed",),
-    alpha: float = 0.05,
-    margin: float | None = None,
-) -> pd.DataFrame:
-    """Candidate minus reference, paired by identical replicate and file bootstrap."""
-    n_classes = len(class_names)
-    arrays: dict[str, tuple[np.ndarray, np.ndarray, list[tuple[Any, ...]]]] = {}
-    for method in methods:
-        subset = pred_df[pred_df["method"] == method]
-        arrays[method] = replicate_arrays(subset, all_files, class_names, rep_cols)
-
-    rows = []
-    for candidate, reference in pairs:
-        if candidate not in arrays or reference not in arrays:
-            raise ValueError(f"Cặp phương pháp không hợp lệ: {candidate} / {reference}.")
-        candidate_true, candidate_pred, candidate_keys = arrays[candidate]
-        reference_true, reference_pred, reference_keys = arrays[reference]
-        if candidate_keys != reference_keys or not np.array_equal(candidate_true, reference_true):
-            raise ValueError(
-                f"{candidate} và {reference}: replicate hoặc thứ tự nhãn file không khớp."
-            )
-
-        boot_candidate = bootstrap_stats(candidate_true, candidate_pred, bootstrap_indices, n_classes)
-        boot_reference = bootstrap_stats(reference_true, reference_pred, bootstrap_indices, n_classes)
-        delta_accuracy = boot_candidate[0] - boot_reference[0]
-        delta_f1 = boot_candidate[1] - boot_reference[1]
-        accuracy_ci = percentile_ci(delta_accuracy, alpha)
-        f1_ci = percentile_ci(delta_f1, alpha)
-        cm_candidate = confusion_counts(candidate_true, candidate_pred, n_classes)
-        cm_reference = confusion_counts(reference_true, reference_pred, n_classes)
-        point_accuracy = float(accuracy_from_cm(cm_candidate).mean() - accuracy_from_cm(cm_reference).mean())
-        point_f1 = float(macro_f1_from_cm(cm_candidate).mean() - macro_f1_from_cm(cm_reference).mean())
-
-        row: dict[str, Any] = {
-            "candidate": candidate, "reference": reference,
-            "delta_accuracy": point_accuracy,
-            "delta_accuracy_ci_lo": accuracy_ci[0], "delta_accuracy_ci_hi": accuracy_ci[1],
-            "delta_macro_f1": point_f1,
-            "delta_macro_f1_ci_lo": f1_ci[0], "delta_macro_f1_ci_hi": f1_ci[1],
-            "n_replicates": len(candidate_keys), "n_files": len(all_files),
-        }
-        if margin is not None and candidate == "hybrid" and reference == "hilbert_offline":
-            row["non_inferior_accuracy"] = bool(accuracy_ci[0] > -margin)
-            row["non_inferior_macro_f1"] = bool(f1_ci[0] > -margin)
-        rows.append(row)
-    return pd.DataFrame(rows)
-
 
 def per_class_recall(
     pred_df: pd.DataFrame,
@@ -971,7 +838,6 @@ def per_class_recall(
             })
     return pd.DataFrame(rows)
 
-
 def file_error_table(pred_df: pd.DataFrame, cond_col: str) -> pd.DataFrame:
     data = pred_df.assign(wrong=pred_df["y_true"] != pred_df["y_pred"])
     wrong = data[data["wrong"]]
@@ -990,35 +856,22 @@ def file_error_table(pred_df: pd.DataFrame, cond_col: str) -> pd.DataFrame:
     )
     return table.sort_values([cond_col, "n_sai"], ascending=[True, False]).reset_index(drop=True)
 
-
 def evaluate_clean_predictions(
     predictions: pd.DataFrame,
     methods: Sequence[str],
-    method_comparisons: Sequence[tuple[str, str]],
-    primary_method: str,
     all_files: Sequence[str],
     class_names: Sequence[str],
-    bootstrap_indices: np.ndarray,
-    *,
-    alpha: float = 0.05,
-    noninferiority_margin: float | None = None,
 ) -> dict[str, Any]:
     main = summarize_conditions(
-        predictions, "method", methods, primary_method, all_files, class_names,
-        bootstrap_indices, alpha=alpha,
+        predictions, "method", methods, all_files, class_names, rep_cols=("seed",),
     )
     return {
         "main": main,
         "summary": main["summary"],
         "metrics_by_seed": main["per_seed"],
-        "delta_table": paired_method_deltas(
-            predictions, method_comparisons, methods, all_files, class_names,
-            bootstrap_indices, alpha=alpha, margin=noninferiority_margin,
-        ),
         "recall_table": per_class_recall(predictions, "method", methods, class_names),
         "error_table": file_error_table(predictions, "method"),
     }
-
 
 def detailed_metrics_by_seed(
     pred_df: pd.DataFrame,
@@ -1057,8 +910,6 @@ def detailed_metrics_by_seed(
             "files_sai": ", ".join(wrong_files) if wrong_files else "-",
         })
     return pd.DataFrame(rows)
-
-
 
 def build_detailed_metrics_table(
     predictions: pd.DataFrame,
@@ -1126,8 +977,6 @@ def build_detailed_metrics_table(
 
     return details
 
-
-
 # ---------------------------------------------------------------------------
 # SNR robustness and clean-feature parity
 # ---------------------------------------------------------------------------
@@ -1180,7 +1029,6 @@ def find_raw_manifest(
         )
     return raw.reset_index(drop=True), manifest_path
 
-
 def check_dsp_methods(
     methods: Sequence[str],
     target_fs_hz: float,
@@ -1206,7 +1054,6 @@ def check_dsp_methods(
                 f"dsp.envelope_by_method không hỗ trợ method={method!r}: "
                 "kiểm tra src/dsp.py và cấu hình Hilbert Block."
             ) from exc
-
 
 def build_feature_table_for(
     raw_manifest: pd.DataFrame,
@@ -1245,7 +1092,6 @@ def build_feature_table_for(
     table[group_col] = table[group_col].astype(str)
     table[label_col] = table[label_col].astype(str)
     return table.sort_values([group_col, "window_idx"]).reset_index(drop=True)
-
 
 def run_parity_check(
     raw_manifest: pd.DataFrame,
@@ -1309,142 +1155,3 @@ def run_parity_check(
         )
     print(f"Parity check: ĐẠT trên {len(chosen)} file × {len(methods)} phương pháp.")
 
-
-def add_awgn(signal: np.ndarray, snr_db: float, seed: int) -> np.ndarray:
-    signal = np.asarray(signal, dtype=np.float64)
-    centered = signal - np.mean(signal)
-    signal_power = np.mean(centered ** 2)
-    noise = np.random.default_rng(seed).standard_normal(signal.shape)
-    noise_power = np.mean(noise ** 2)
-    if signal_power <= 0 or noise_power <= 0:
-        return signal.copy()
-    noise *= np.sqrt(signal_power / (10.0 ** (float(snr_db) / 10.0)) / noise_power)
-    return signal + noise
-
-
-def awgn_seed(snr_db: float, draw: int, file_id: str) -> int:
-    text = f"CWRU-AWGN-v2|{snr_db}|{draw}|{file_id}"
-    return int(hashlib.sha256(text.encode("utf-8")).hexdigest()[:8], 16)
-
-
-def make_awgn_loader(snr_db: float, draw: int) -> Callable:
-    def loader(filepath, source_fs_hz, target_fs_hz):
-        signal = io_utils.load_de_signal_resampled(filepath, source_fs_hz, target_fs_hz)
-        return add_awgn(signal, snr_db, awgn_seed(snr_db, draw, file_stem(filepath)))
-    return loader
-
-
-def run_noise_sweep(
-    raw_manifest: pd.DataFrame,
-    feature_tables: Mapping[str, pd.DataFrame],
-    methods: Sequence[str],
-    method_comparisons: Sequence[tuple[str, str]],
-    folds: Mapping[int, Sequence[tuple[Sequence[str], Sequence[str]]]],
-    fold_state: Mapping[tuple[str, int, int], tuple[list[np.ndarray], StandardScaler]],
-    feature_cols: Sequence[str],
-    class_names: Sequence[str],
-    class_to_id: Mapping[str, int],
-    all_files: Sequence[str],
-    bootstrap_indices: np.ndarray,
-    primary_method: str,
-    mlp_kwargs: Mapping[str, Any],
-    *,
-    snr_levels_db: Sequence[float],
-    n_noise_draws: int,
-    noninferiority_margin: float | None,
-    alpha: float,
-    band_hz: Sequence[float],
-    window_size: int,
-    stride: int,
-    warmup_samples: int,
-    target_fs_hz: float,
-    lp_cutoff_hz: float,
-    bandpass_order: int,
-    lowpass_order: int,
-    envelope_method_kwargs: Mapping[str, Mapping[str, Any]],
-    run_parity: bool = True,
-) -> dict[str, Any]:
-    """Build noisy feature tables and evaluate saved clean models without refitting."""
-    import tensorflow as tf
-
-    check_dsp_methods(
-        methods, target_fs_hz, band_hz, lp_cutoff_hz,
-        bandpass_order, lowpass_order, envelope_method_kwargs,
-    )
-    if run_parity:
-        run_parity_check(
-            raw_manifest, feature_tables, methods, all_files,
-            pd.Series({file_id: group["label"].iloc[0]
-                       for file_id, group in raw_manifest.groupby("file_id")}),
-            feature_cols,
-            band_hz=band_hz, window_size=window_size, stride=stride,
-            warmup_samples=warmup_samples, target_fs_hz=target_fs_hz,
-            lp_cutoff_hz=lp_cutoff_hz, bandpass_order=bandpass_order,
-            lowpass_order=lowpass_order, envelope_method_kwargs=envelope_method_kwargs,
-        )
-
-    noise_tables: dict[tuple[str, float, int], pd.DataFrame] = {}
-    for snr_db in snr_levels_db:
-        for draw in range(n_noise_draws):
-            for method in methods:
-                print(f"Trích đặc trưng nhiễu: {method:20s} SNR={snr_db:>3} dB, lần rút {draw}")
-                noisy_table = build_feature_table_for(
-                    raw_manifest, method, make_awgn_loader(float(snr_db), draw),
-                    band_hz=band_hz, window_size=window_size, stride=stride,
-                    warmup_samples=warmup_samples, target_fs_hz=target_fs_hz,
-                    lp_cutoff_hz=lp_cutoff_hz, bandpass_order=bandpass_order,
-                    lowpass_order=lowpass_order, envelope_method_kwargs=envelope_method_kwargs,
-                )
-                clean_table = feature_tables[method]
-                keys_noisy = noisy_table[["file_id", "window_idx"]].astype(str).to_numpy()
-                keys_clean = clean_table[["file_id", "window_idx"]].astype(str).to_numpy()
-                if not np.array_equal(keys_noisy, keys_clean):
-                    raise RuntimeError(f"{method}: bảng nhiễu và bảng sạch không cùng tập cửa sổ.")
-                noise_tables[(method, float(snr_db), draw)] = noisy_table
-
-    noise_rows: list[dict[str, Any]] = []
-    for method in methods:
-        evaluation_model = models.build_primary_mlp(
-            input_dim=len(feature_cols), n_classes=len(class_names), **dict(mlp_kwargs)
-        )
-        for seed, splits in folds.items():
-            for fold_id, (_, test_files) in enumerate(splits, start=1):
-                state_key = (method, int(seed), fold_id)
-                if state_key not in fold_state:
-                    raise KeyError(f"Thiếu model/scaler đã lưu cho {state_key}.")
-                weights, scaler = fold_state[state_key]
-                evaluation_model.set_weights(weights)
-                test_file_set = set(test_files)
-                for snr_db in snr_levels_db:
-                    for draw in range(n_noise_draws):
-                        table = noise_tables[(method, float(snr_db), draw)]
-                        test_df = table[table["file_id"].astype(str).isin(test_file_set)].reset_index(drop=True)
-                        x_test = scaler.transform(test_df[list(feature_cols)].to_numpy(dtype=np.float32))
-                        probabilities = evaluation_model.predict(x_test, verbose=0)
-                        for row in aggregate_file_predictions(test_df, probabilities, class_names):
-                            row.update(method=method, seed=int(seed), fold=fold_id,
-                                       snr_db=float(snr_db), draw=draw)
-                            noise_rows.append(row)
-        del evaluation_model
-        tf.keras.backend.clear_session()
-
-    noise_predictions = pd.DataFrame(noise_rows)
-    summaries, deltas = [], []
-    for snr_db in snr_levels_db:
-        subset = noise_predictions[noise_predictions["snr_db"] == float(snr_db)]
-        result = summarize_conditions(
-            subset, "method", methods, primary_method, all_files, class_names,
-            bootstrap_indices, rep_cols=("seed", "draw"), alpha=alpha,
-        )
-        summaries.append(result["summary"].assign(snr_db=float(snr_db)))
-        deltas.append(paired_method_deltas(
-            subset, method_comparisons, methods, all_files, class_names,
-            bootstrap_indices, rep_cols=("seed", "draw"), alpha=alpha,
-            margin=noninferiority_margin,
-        ).assign(snr_db=float(snr_db)))
-
-    return {
-        "predictions": noise_predictions,
-        "summary": pd.concat(summaries, ignore_index=True) if summaries else pd.DataFrame(),
-        "delta": pd.concat(deltas, ignore_index=True) if deltas else pd.DataFrame(),
-    }
