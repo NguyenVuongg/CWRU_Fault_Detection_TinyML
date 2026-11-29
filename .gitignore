@@ -9,8 +9,10 @@ __pycache__/
 *.py[cod]
 .vscode/
 .venv/
+/.venv311/
 
 /notebooks/giai_doan_0_khao_sat/ 
+/notebooks/giai_doan_1_tien_xu_ly/data/clean/
 /notebooks/giai_doan_1_tien_xu_ly/outputs/
 /notebooks/giai_doan_2_model/outputs/
 /notebooks/giai_doan_3_dsp/
