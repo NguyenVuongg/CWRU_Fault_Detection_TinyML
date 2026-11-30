@@ -31,6 +31,7 @@ MANIFEST_CACHE_REQUIRED_COLUMNS = {
     "resolved_sample_rate_source",
     "record_duration_sec",
     "manifest_schema_version",
+    "physical_defect_id",
 }
 
 SCOPE_EXCLUDE_WARNING_KEYWORDS = (
@@ -67,6 +68,7 @@ def _validate_manifest_contract(manifest: pd.DataFrame, *, stage: str) -> None:
             "resolved_sample_rate_source",
             "rpm",
             "rpm_source",
+            "physical_defect_id",
         ],
         "scope": [
             "file_path",
@@ -77,6 +79,7 @@ def _validate_manifest_contract(manifest: pd.DataFrame, *, stage: str) -> None:
             "resolved_sample_rate_source",
             "rpm",
             "rpm_source",
+            "physical_defect_id",
         ],
     }
 

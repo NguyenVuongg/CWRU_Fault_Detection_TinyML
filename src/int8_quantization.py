@@ -316,12 +316,14 @@ def export_standardized_int8(
     scaler_scale: Sequence[float],
     seed: int = 42,
     representative_count: int = 256,
+    method: str = "hybrid",
 ) -> dict[str, Any]:
-    """Export a separate INT8 artifact whose model input is standardized float features."""
+    """Export a full-integer TFLite model that consumes quantized z-scores."""
     import tensorflow as tf
 
+    if not method.isidentifier():
+        raise ValueError(f"Invalid envelope method: {method!r}.")
     output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
     indices = balanced_representative_indices(
         representative_frame, n_samples=representative_count, seed=seed
     )
@@ -338,15 +340,19 @@ def export_standardized_int8(
     converter.inference_input_type = tf.int8
     converter.inference_output_type = tf.int8
     model_bytes = converter.convert()
-    model_path = output_dir / "mlp_4class_hybrid_standardized_int8.tflite"
-    model_path.write_bytes(model_bytes)
+    model_path = output_dir / f"mlp_{len(class_names)}class_{method}_standardized_int8.tflite"
 
     interpreter = tf.lite.Interpreter(model_content=model_bytes)
     interpreter.allocate_tensors()
     inp, out = interpreter.get_input_details()[0], interpreter.get_output_details()[0]
     if inp["dtype"] != np.int8 or out["dtype"] != np.int8:
         raise RuntimeError(f"Expected INT8 I/O, got {inp['dtype']} -> {out['dtype']}.")
+    if inp["shape"].tolist() != [1, len(feature_cols)] or out["shape"].tolist() != [1, len(class_names)]:
+        raise RuntimeError(f"Unexpected TFLite tensor shapes: {inp['shape']} -> {out['shape']}.")
+    if not all(np.isfinite(scale) and scale > 0 for scale in (inp["quantization"][0], out["quantization"][0])):
+        raise RuntimeError("Invalid TFLite tensor quantization scale.")
     info = {
+        "envelope_method": method,
         "model_path": str(model_path.resolve()), "model_size_bytes": int(len(model_bytes)),
         "input_dtype": str(inp["dtype"]), "input_shape": inp["shape"].tolist(),
         "input_scale": float(inp["quantization"][0]), "input_zero_point": int(inp["quantization"][1]),
@@ -362,6 +368,101 @@ def export_standardized_int8(
     }
     rep_manifest = representative_frame.iloc[indices].copy()
     manifest_cols = [c for c in ("file_id", "window_idx", "label", "class_label", "load_hp") if c in rep_manifest]
+    output_dir.mkdir(parents=True, exist_ok=True)
+    model_path.write_bytes(model_bytes)
     rep_manifest[manifest_cols].to_csv(output_dir / "representative_samples.csv", index=False)
-    (output_dir / "quantization_config.json").write_text(json.dumps(info, indent=2, ensure_ascii=False), encoding="utf-8")
+    config = dict(info, model_path=model_path.name)
+    (output_dir / "quantization_config.json").write_text(json.dumps(config, indent=2, ensure_ascii=False), encoding="utf-8")
     return {"model_bytes": model_bytes, "interpreter": interpreter, "input_detail": inp, "output_detail": out, "metadata": info}
+
+
+def fit_and_export_standardized_int8(
+    method: str,
+    table: pd.DataFrame,
+    output_dir: str | Path,
+    *,
+    feature_cols: Sequence[str],
+    class_names: Sequence[str],
+    mlp_kwargs: Mapping[str, Any],
+    epochs: int,
+    batch_size: int,
+    learning_rate: float,
+    use_class_weight: bool,
+    seed: int = 42,
+    representative_seed: int = 24042,
+    label_col: str = "label",
+) -> dict[str, Any]:
+    """Fit a deployment MLP and its scaler on all windows of one DSP method."""
+    import tensorflow as tf
+    from . import models
+
+    features = table[list(feature_cols)].to_numpy(dtype=np.float32)
+    if table.empty or not np.isfinite(features).all():
+        raise ValueError(f"{method}: training features must be non-empty and finite.")
+    class_to_id = {name: i for i, name in enumerate(class_names)}
+    labels = table[label_col].map(class_to_id)
+    if labels.isna().any():
+        raise ValueError(f"{method}: training table contains unknown labels.")
+    y_train = labels.to_numpy(dtype=np.int32)
+    scaler = StandardScaler()
+    X_train = scaler.fit_transform(features)
+
+    tf.keras.backend.clear_session()
+    tf.keras.utils.set_random_seed(seed)
+    model = models.build_primary_mlp(
+        input_dim=len(feature_cols), n_classes=len(class_names),
+        name=f"mlp_{len(class_names)}class_{method}_final_scaled", **dict(mlp_kwargs),
+    )
+    model.compile(
+        optimizer=tf.keras.optimizers.Adam(learning_rate=learning_rate),
+        loss="sparse_categorical_crossentropy",
+        metrics=["accuracy"],
+    )
+    class_weight = models.compute_class_weights(y_train, len(class_names)) if use_class_weight else None
+    history = model.fit(
+        X_train, y_train, epochs=epochs, batch_size=batch_size, verbose=0, class_weight=class_weight,
+    )
+    export = export_standardized_int8(
+        model, X_train, table, output_dir,
+        feature_cols=feature_cols, class_names=class_names,
+        scaler_mean=scaler.mean_, scaler_scale=scaler.scale_,
+        seed=representative_seed, method=method,
+    )
+    parity_X = X_train[:512]
+    keras_prob = model.predict(parity_X, verbose=0)
+    tflite_prob, _ = _tflite_probabilities(
+        export["interpreter"], export["input_detail"], export["output_detail"], parity_X,
+    )
+    error = np.abs(keras_prob - tflite_prob)
+    if not np.isfinite(error).all():
+        raise RuntimeError(f"{method}: non-finite probabilities in INT8 export diagnostic.")
+
+    scaler_stats = "feature_scaler_stats.csv"
+    pd.DataFrame({"feature": feature_cols, "mean": scaler.mean_, "scale": scaler.scale_}).to_csv(
+        Path(output_dir) / scaler_stats, index=False,
+    )
+    info = export["metadata"]
+    return {
+        "selected_method": method,
+        "final_fit": {
+            "data": "full feature table for this envelope method",
+            "n_files": int(table["file_id"].nunique()), "n_windows": len(table),
+            "epochs": epochs, "batch_size": batch_size, "learning_rate": learning_rate,
+            "random_seed": seed, "mlp_kwargs": dict(mlp_kwargs), "use_class_weight": use_class_weight,
+            "final_loss": float(history.history["loss"][-1]),
+        },
+        "class_names_and_output_order": info["class_names_and_output_order"],
+        "feature_columns_in_input_order": info["feature_columns_in_input_order"],
+        "input_preprocessing": info["input_preprocessing"],
+        "scaler_stats_csv": scaler_stats,
+        "quantization_config": "quantization_config.json",
+        "tflite_int8_path": Path(info["model_path"]).name,
+        "tflite_model_size_bytes": info["model_size_bytes"],
+        "train_diagnostic_windows": len(parity_X),
+        "train_diagnostic_top1_agreement_vs_keras": float(
+            np.mean(keras_prob.argmax(axis=1) == tflite_prob.argmax(axis=1))
+        ),
+        "train_diagnostic_mean_probability_error_vs_keras": float(error.mean()),
+        "train_diagnostic_p95_probability_error_vs_keras": float(np.percentile(error, 95)),
+        "train_diagnostic_max_probability_error_vs_keras": float(error.max()),
+    }

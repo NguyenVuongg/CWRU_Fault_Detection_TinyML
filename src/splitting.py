@@ -50,6 +50,79 @@ def resolve_label_col(feature_df: pd.DataFrame, label_col=None,
         )
         return fallback
 
+
+def leave_one_load_out_splits(
+    manifest: pd.DataFrame,
+    *,
+    file_col: str = "file_id",
+    label_col: str = "label",
+    load_col: str = "load_hp",
+    class_names: Iterable[str] = ("Normal", "IR", "OR", "B"),
+) -> list[tuple[list[str], list[str]]]:
+    """Return (train_files, test_files) for each held-out load, with guards."""
+    required = {file_col, label_col, load_col}
+    missing = required - set(manifest.columns)
+    if missing:
+        raise ValueError(f"Manifest thiếu cột LOLO: {sorted(missing)}")
+    files = manifest[[file_col, label_col, load_col]].drop_duplicates()
+    if files[file_col].duplicated().any():
+        raise ValueError("Một file có nhiều label/load trong manifest.")
+    classes = set(map(str, class_names))
+    loads = sorted(files[load_col].dropna().unique().tolist())
+    if len(loads) < 2 or files[load_col].isna().any():
+        raise ValueError("LOLO cần ít nhất hai load hợp lệ và mọi file phải có load.")
+    all_files = set(files[file_col].astype(str))
+    splits = []
+    for load in loads:
+        test_meta = files.loc[files[load_col] == load]
+        train_meta = files.loc[files[load_col] != load]
+        train_files = sorted(train_meta[file_col].astype(str).tolist())
+        test_files = sorted(test_meta[file_col].astype(str).tolist())
+        if set(train_files) | set(test_files) != all_files or set(train_files) & set(test_files):
+            raise RuntimeError(f"LOLO load={load}: file coverage/overlap không hợp lệ.")
+        if set(train_meta[label_col].astype(str)) != classes:
+            raise ValueError(f"LOLO load={load}: Train thiếu lớp: {classes-set(train_meta[label_col].astype(str))}")
+        if set(test_meta[label_col].astype(str)) != classes:
+            raise ValueError(f"LOLO load={load}: Test thiếu lớp: {classes-set(test_meta[label_col].astype(str))}")
+        splits.append((train_files, test_files))
+    return splits
+
+
+def leave_one_defect_out_splits(
+    manifest: pd.DataFrame,
+    *,
+    file_col: str = "file_id",
+    defect_col: str = "physical_defect_id",
+    label_col: str = "label",
+    class_names: Iterable[str] = ("Normal", "IR", "OR", "B"),
+) -> list[tuple[list[str], list[str]]]:
+    """Leave one defect/Normal-recording group out; reject unresolved IDs."""
+    required = {file_col, defect_col, label_col}
+    missing = required - set(manifest.columns)
+    if missing:
+        raise ValueError(f"Manifest thiếu cột LODO: {sorted(missing)}")
+    files = manifest[[file_col, defect_col, label_col]].drop_duplicates()
+    if files[file_col].duplicated().any():
+        raise ValueError("Một file có nhiều defect ID/label trong manifest.")
+    if files[defect_col].isna().any() or files[defect_col].astype(str).str.strip().eq("").any():
+        raise ValueError("LODO bị dừng: physical_defect_id còn thiếu.")
+    all_files = set(files[file_col].astype(str))
+    classes = set(map(str, class_names))
+    splits = []
+    for defect_id in sorted(files[defect_col].astype(str).unique()):
+        test_meta = files.loc[files[defect_col].astype(str) == defect_id]
+        train_meta = files.loc[files[defect_col].astype(str) != defect_id]
+        train_files = sorted(train_meta[file_col].astype(str).tolist())
+        test_files = sorted(test_meta[file_col].astype(str).tolist())
+        if set(train_files) | set(test_files) != all_files or set(train_files) & set(test_files):
+            raise RuntimeError(f"LODO defect={defect_id}: file coverage/overlap không hợp lệ.")
+        if set(train_meta[label_col].astype(str)) != classes:
+            raise ValueError(f"LODO defect={defect_id}: Train thiếu lớp.")
+        if set(test_meta[defect_col].astype(str)) != {defect_id}:
+            raise RuntimeError(f"LODO defect={defect_id}: nhóm test bị trộn.")
+        splits.append((train_files, test_files))
+    return splits
+
     raise ValueError(
         f"Bảng đặc trưng không có cả '{preferred}' lẫn '{fallback}'."
     )

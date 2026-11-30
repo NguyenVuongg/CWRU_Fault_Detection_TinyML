@@ -3,7 +3,7 @@ src/dsp_benchmark.py
 =======================
 Benchmark offline: ứng viên (Hybrid nhân quả, hoặc FFT-Hilbert theo khối cho MCU) so với
 FFT-Hilbert toàn file (tham chiếu ngoại tuyến).
-Phạm vi: DSP Fidelity + Robustness. Không có Square-Law, ML, chu kỳ CPU, Flash/SRAM, AWGN.
+Phạm vi: DSP fidelity và robustness; không có Square-Law, ML, chu kỳ CPU, Flash/SRAM.
 
 Thiết kế
 --------
