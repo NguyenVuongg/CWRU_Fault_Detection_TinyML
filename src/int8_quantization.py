@@ -8,8 +8,9 @@ and apply the training-fold scaler once before quantizing each input tensor.
 from __future__ import annotations
 
 import json
+import warnings
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping, Sequence, SupportsInt, cast
 
 import numpy as np
 import pandas as pd
@@ -57,6 +58,31 @@ def balanced_representative_indices(
         if not added:
             break
     return np.asarray(selected, dtype=np.int64)
+
+
+def _convert_calibrated_int8(converter) -> bytes:
+    with warnings.catch_warnings():
+        # TensorFlow calibrates this converter using the provided representative dataset.
+        warnings.filterwarnings(
+            "ignore",
+            message=r"Statistics for quantized inputs were expected, but not specified; continuing anyway\.$",
+            category=UserWarning,
+            module=r"tensorflow\.lite\.python\.convert$",
+        )
+        return converter.convert()
+
+
+def _create_tflite_interpreter(model_content: bytes):
+    import tensorflow as tf
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r"\s*Warning: tf\.lite\.Interpreter is deprecated\b",
+            category=UserWarning,
+            module=r"tensorflow\.lite\.python\.interpreter$",
+        )
+        return tf.lite.Interpreter(model_content=model_content)
 
 
 def _tflite_probabilities(interpreter, input_detail, output_detail, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -130,7 +156,7 @@ def run_int8_cross_validation(
     missing = sorted(required - set(feature_df.columns))
     if missing:
         raise ValueError(f"Feature table is missing columns: {missing}")
-    if not feature_df[list(feature_cols)].apply(lambda col: np.isfinite(col.to_numpy(dtype=float)).all()).all():
+    if not np.isfinite(feature_df[list(feature_cols)].to_numpy(dtype=float)).all():
         raise ValueError("Feature table contains NaN or Inf.")
 
     file_rows: list[dict[str, Any]] = []
@@ -171,7 +197,7 @@ def run_int8_cross_validation(
             keras_prob = np.asarray(model.predict(X_test, verbose=0), dtype=np.float32)
             converter = tf.lite.TFLiteConverter.from_keras_model(model)
             tflite_float = converter.convert()
-            float_interpreter = tf.lite.Interpreter(model_content=tflite_float)
+            float_interpreter = _create_tflite_interpreter(tflite_float)
             float_interpreter.allocate_tensors()
             float_in = float_interpreter.get_input_details()[0]
             float_out = float_interpreter.get_output_details()[0]
@@ -198,8 +224,8 @@ def run_int8_cross_validation(
             converter.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS_INT8]
             converter.inference_input_type = tf.int8
             converter.inference_output_type = tf.int8
-            tflite_int8 = converter.convert()
-            int8_interpreter = tf.lite.Interpreter(model_content=tflite_int8)
+            tflite_int8 = _convert_calibrated_int8(converter)
+            int8_interpreter = _create_tflite_interpreter(tflite_int8)
             int8_interpreter.allocate_tensors()
             int8_in = int8_interpreter.get_input_details()[0]
             int8_out = int8_interpreter.get_output_details()[0]
@@ -273,17 +299,22 @@ def run_int8_cross_validation(
     metrics_rows: list[dict[str, Any]] = []
     confusion_rows: list[dict[str, Any]] = []
     for level, predictions in (("file", file_predictions), ("window", window_predictions)):
-        for (version, seed), group in predictions.groupby(["version", "seed"], sort=True):
+        for (version, seed_key), group in predictions.groupby(["version", "seed"], sort=True):
+            seed = int(cast(SupportsInt, seed_key))  # Prediction rows store integer seeds.
             truth = group["y_true"].map(class_to_id).to_numpy(dtype=np.int32)
             pred = group["y_pred"].map(class_to_id).to_numpy(dtype=np.int32)
             cm = confusion_matrix(truth, pred, labels=np.arange(len(class_names)))
             row: dict[str, Any] = {
-                "level": level, "version": version, "seed": int(seed),
+                "level": level, "version": version, "seed": seed,
                 "accuracy": float(accuracy_score(truth, pred)),
                 "macro_f1": float(f1_score(truth, pred, labels=np.arange(len(class_names)), average="macro", zero_division=0)),
             }
-            precision = precision_score(truth, pred, labels=np.arange(len(class_names)), average=None, zero_division=0)
-            recall = recall_score(truth, pred, labels=np.arange(len(class_names)), average=None, zero_division=0)
+            precision = np.asarray(
+                precision_score(truth, pred, labels=np.arange(len(class_names)), average=None, zero_division=0)
+            )
+            recall = np.asarray(
+                recall_score(truth, pred, labels=np.arange(len(class_names)), average=None, zero_division=0)
+            )
             for class_id, class_name in enumerate(class_names):
                 row[f"precision_{class_name}"] = float(precision[class_id])
                 row[f"recall_{class_name}"] = float(recall[class_id])
@@ -291,7 +322,7 @@ def run_int8_cross_validation(
             for i, true_name in enumerate(class_names):
                 for j, predicted_name in enumerate(class_names):
                     confusion_rows.append({
-                        "level": level, "version": version, "seed": int(seed), "true": true_name,
+                        "level": level, "version": version, "seed": seed, "true": true_name,
                         "predicted": predicted_name, "count": int(cm[i, j]),
                     })
     return {
@@ -339,10 +370,10 @@ def export_standardized_int8(
     converter.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS_INT8]
     converter.inference_input_type = tf.int8
     converter.inference_output_type = tf.int8
-    model_bytes = converter.convert()
+    model_bytes = _convert_calibrated_int8(converter)
     model_path = output_dir / f"mlp_{len(class_names)}class_{method}_standardized_int8.tflite"
 
-    interpreter = tf.lite.Interpreter(model_content=model_bytes)
+    interpreter = _create_tflite_interpreter(model_bytes)
     interpreter.allocate_tensors()
     inp, out = interpreter.get_input_details()[0], interpreter.get_output_details()[0]
     if inp["dtype"] != np.int8 or out["dtype"] != np.int8:
@@ -406,6 +437,10 @@ def fit_and_export_standardized_int8(
     y_train = labels.to_numpy(dtype=np.int32)
     scaler = StandardScaler()
     X_train = scaler.fit_transform(features)
+    scaler_mean = scaler.mean_
+    scaler_scale = scaler.scale_
+    if not isinstance(scaler_mean, np.ndarray) or not isinstance(scaler_scale, np.ndarray):
+        raise RuntimeError(f"{method}: fitted scaler did not produce mean and scale arrays.")
 
     tf.keras.backend.clear_session()
     tf.keras.utils.set_random_seed(seed)
@@ -425,7 +460,8 @@ def fit_and_export_standardized_int8(
     export = export_standardized_int8(
         model, X_train, table, output_dir,
         feature_cols=feature_cols, class_names=class_names,
-        scaler_mean=scaler.mean_, scaler_scale=scaler.scale_,
+        scaler_mean=[float(value) for value in scaler_mean],
+        scaler_scale=[float(value) for value in scaler_scale],
         seed=representative_seed, method=method,
     )
     parity_X = X_train[:512]
@@ -438,7 +474,7 @@ def fit_and_export_standardized_int8(
         raise RuntimeError(f"{method}: non-finite probabilities in INT8 export diagnostic.")
 
     scaler_stats = "feature_scaler_stats.csv"
-    pd.DataFrame({"feature": feature_cols, "mean": scaler.mean_, "scale": scaler.scale_}).to_csv(
+    pd.DataFrame({"feature": feature_cols, "mean": scaler_mean, "scale": scaler_scale}).to_csv(
         Path(output_dir) / scaler_stats, index=False,
     )
     info = export["metadata"]
