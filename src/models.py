@@ -2,14 +2,14 @@
 """
 src/models.py
 ================
-MLP 28 đặc trưng cho dự án (đã gỡ toàn bộ CNN 1D).
+MLP 22 đặc trưng cho dự án.
 
 SỐ LỚP: mặc định lấy từ config.CLASS_SCHEME_DEFAULT ("4class" -> 4 lớp
 Normal / IR / OR / B). Muốn chạy 10 lớp thì đổi CLASS_SCHEME_DEFAULT trong
 config, hoặc truyền n_classes=N_CLASSES_10 và dùng cột nhãn 10 lớp.
 
-Kiến trúc chốt: 28 -> 32 -> 16 -> n_classes (softmax).
-Ablation nhóm đặc trưng chỉ đổi input_dim (11 / 21 / 28), giữ nguyên 32 -> 16.
+Kiến trúc chốt: 22 -> 32 -> 16 -> n_classes (softmax).
+Ablation nhóm đặc trưng chỉ đổi input_dim, giữ nguyên 32 -> 16.
 """
 
 import numpy as np
@@ -19,11 +19,12 @@ import tensorflow as tf
 from tensorflow.keras import Model, Input, layers, optimizers, regularizers
 
 from .config import CLASSES_4, CLASSES_10, CLASSES_BY_SCHEME, CLASS_SCHEME_DEFAULT
+from .features_full import EXPECTED_FEATURE_COUNTS
 
 N_CLASSES_4 = len(CLASSES_4)
 N_CLASSES_10 = len(CLASSES_10)
 N_CLASSES_DEFAULT = len(CLASSES_BY_SCHEME[CLASS_SCHEME_DEFAULT])
-PRIMARY_FEATURE_COUNT = 28
+PRIMARY_FEATURE_COUNT = EXPECTED_FEATURE_COUNTS["realized_total"]
 
 # ============================================================================
 # MLP
@@ -87,10 +88,9 @@ def build_mlp(
     return Model(inputs, outputs, name=name)
 
 def build_primary_mlp(n_classes: int = N_CLASSES_DEFAULT, **kwargs) -> Model:
-    """MLP chính: mặc định 28 đặc trưng đã Z-score bằng thống kê Train của fold.
+    """MLP chính: mặc định 22 đặc trưng đã Z-score bằng thống kê Train của fold.
 
-    Cho ablation nhóm đặc trưng, truyền input_dim=11 (Time), 21 (Time+Order)
-    hoặc 28 (đầy đủ); phần ẩn giữ nguyên 32 -> 16.
+    Cho ablation, truyền input_dim theo số đặc trưng được chọn.
     """
     input_dim = int(kwargs.pop("input_dim", PRIMARY_FEATURE_COUNT))
     return build_mlp(

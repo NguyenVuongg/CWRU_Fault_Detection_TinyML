@@ -23,7 +23,7 @@ import pandas as pd
 from sklearn.model_selection import StratifiedKFold
 from sklearn.preprocessing import StandardScaler
 
-from . import dsp, features_full, io_utils, models
+from . import dsp, features_full, io_utils
 
 # ---------------------------------------------------------------------------
 # Generic file and table utilities
@@ -82,17 +82,24 @@ def load_and_audit_feature_tables(
     n_splits: int,
     target_fs_hz: float,
     *,
+    band_hz_by_method: Mapping[str, Sequence[float] | None] | None = None,
     group_col: str = "file_id",
     label_col: str = "label",
     strat_col: str = "class_label",
-    expected_feature_count: int = 28,
-    expected_groups: tuple[int, int, int] = (11, 10, 7),
+    expected_feature_count: int | None = features_full.EXPECTED_FEATURE_COUNTS["realized_total"],
+    expected_groups: tuple[int, int, int] | None = (
+        features_full.EXPECTED_FEATURE_COUNTS["realized_time"],
+        features_full.EXPECTED_FEATURE_COUNTS["realized_order"],
+        features_full.EXPECTED_FEATURE_COUNTS["realized_envelope"],
+    ),
 ) -> dict[str, Any]:
-    """Load all DSP feature tables and run the strict inventory gate."""
+    """Audit DSP tables with a shared fixed band unless a band map is supplied."""
     if primary_method not in methods:
         raise ValueError(f"primary_method={primary_method!r} không nằm trong methods.")
     if set(methods) != set(feature_files):
         raise ValueError("methods và feature_files phải có cùng tập khóa.")
+    if band_hz_by_method is None:
+        band_hz_by_method = dict.fromkeys(methods, dsp.hybrid_band_hz(target_fs_hz))
 
     feature_tables: dict[str, pd.DataFrame] = {}
     table_paths: dict[str, str] = {}
@@ -119,7 +126,7 @@ def load_and_audit_feature_tables(
     time_cols = [c for c in feature_cols if c.startswith("time_")]
     order_cols = [c for c in feature_cols if c.startswith("order_")]
     env_cols = [c for c in feature_cols if c.startswith("envelope_")]
-    if (len(time_cols), len(order_cols), len(env_cols)) != expected_groups:
+    if expected_groups is not None and (len(time_cols), len(order_cols), len(env_cols)) != expected_groups:
         raise ValueError(
             f"Nhóm đặc trưng phải là {expected_groups}, hiện có "
             f"{(len(time_cols), len(order_cols), len(env_cols))}."
@@ -135,6 +142,10 @@ def load_and_audit_feature_tables(
         "physical_defect_id",
         "load_hp", "fault_diameter_mils", "rpm", "rpm_source",
     ]
+    rate_cols = ("source_sample_rate_hz", "feature_sample_rate_hz", "envelope_sample_rate_hz")
+    shared_meta_cols.extend(col for col in rate_cols if col in reference)
+    band_cols = ["dsp_band_low_hz", "dsp_band_high_hz"]
+    adaptive_bands = None
     for method, df in feature_tables.items():
         this_feature_cols = features_full.feature_columns(
             df, expected_count=expected_feature_count, strict_prefix=True
@@ -143,6 +154,10 @@ def load_and_audit_feature_tables(
             raise ValueError(f"{method}: danh sách/thứ tự feature khác bảng {primary_method}.")
         if "dsp_method" not in df.columns:
             raise ValueError(f"{method}: thiếu metadata dsp_method; hãy build lại bảng từ notebook 05.")
+        if "feature_sample_rate_hz" in df and not np.allclose(
+            df["feature_sample_rate_hz"].to_numpy(float), target_fs_hz, rtol=0, atol=1e-9
+        ):
+            raise ValueError(f"{method}: bảng feature không dùng tần số DSP {target_fs_hz:g} Hz.")
         actual_methods = set(df["dsp_method"].dropna().astype(str).unique())
         expected_method = expected_dsp_method.get(method, method)
         if actual_methods != {expected_method}:
@@ -154,6 +169,32 @@ def load_and_audit_feature_tables(
             df[key_cols].to_numpy(), reference[key_cols].to_numpy()
         ):
             raise ValueError(f"{method}: tập file/cửa sổ khác bảng {primary_method}.")
+        expected_band = band_hz_by_method[method]
+        if any(col not in df for col in [*band_cols, "dsp_band_source"]):
+            raise ValueError(f"{method}: thiếu metadata dải DSP. Hãy chạy lại notebook 05.")
+        bands = df[band_cols].to_numpy(float)
+        band_sources = df["dsp_band_source"].fillna("")
+        if expected_band is None:
+            # Bảng từ các lượt Fast Kurtogram có thể được kiểm kê bằng cấu hình lịch sử.
+            if not band_sources.eq("fast_kurtogram").all():
+                raise ValueError(f"{method}: cần bảng đặc trưng từ Fast Kurtogram.")
+            low, high = bands.T
+            if not ((0 < low) & (low < high) & (high < target_fs_hz / 2)).all():
+                raise ValueError(f"{method}: dải Fast Kurtogram nằm ngoài giới hạn hợp lệ.")
+            if df.groupby(group_col)[band_cols].nunique().gt(1).any().any():
+                raise ValueError(f"{method}: các cửa sổ của cùng file phải dùng cùng dải Fast Kurtogram.")
+            if adaptive_bands is None:
+                adaptive_bands = bands
+            elif not np.array_equal(bands, adaptive_bands):
+                raise ValueError(f"{method}: dải Fast Kurtogram khác giữa các bảng đặc trưng.")
+        elif not (
+            band_sources.eq("fixed").all()
+            and np.allclose(bands, expected_band, rtol=0.0, atol=1e-9)
+        ):
+            raise ValueError(
+                f"{method}: cần bảng đặc trưng dùng dải DSP cố định {expected_band} Hz. "
+                "Hãy tạo lại bảng từ notebook 05."
+            )
 
         missing_meta = [c for c in shared_meta_cols if c not in df.columns or c not in reference.columns]
         if missing_meta:
@@ -276,6 +317,7 @@ def _load_manifest_folds(
     all_files: Sequence[str],
     strat_by_file: pd.Series,
     strict_hash: bool,
+    strat_col: str = "class_label",
 ) -> tuple[dict[int, dict[str, int]] | None, str]:
     path = os.fspath(manifest_path)
     if not os.path.isfile(path):
@@ -291,7 +333,7 @@ def _load_manifest_folds(
                 raise ValueError(message)
             warnings.warn(message)
 
-    manifest = pd.read_csv(path)
+    manifest = pd.read_csv(path, dtype={"file_id": str, "class_label": str})
     if "file_id" not in manifest.columns:
         if "file_path" not in manifest.columns:
             return None, "manifest thiếu cả file_id và file_path"
@@ -304,15 +346,15 @@ def _load_manifest_folds(
         return None, f"manifest thiếu cột {missing[:3]}..."
     if set(manifest["file_id"]) != set(all_files) or manifest["file_id"].duplicated().any():
         return None, "tập file của manifest fold khác bảng đặc trưng hoặc file_id bị trùng"
-    if "class_label" in manifest.columns:
+    if strat_col in manifest.columns:
         mismatch = (
-            manifest.set_index("file_id")["class_label"]
+            manifest.set_index("file_id")[strat_col]
             .astype(str)
             .reindex(pd.Index(all_files))
             != strat_by_file.reindex(pd.Index(all_files)).astype(str)
         )
         if mismatch.any():
-            return None, "class_label trong manifest khác bảng đặc trưng"
+            return None, f"{strat_col} trong manifest khác bảng đặc trưng"
 
     fold_assignments: dict[int, dict[str, int]] = {}
     for seed in seeds:
@@ -347,6 +389,8 @@ def validate_group_folds(
     strat_by_file: pd.Series,
     class_names: Sequence[str],
     n_splits: int,
+    *,
+    require_all_test_labels: bool = True,
 ) -> None:
     all_files_sorted = sorted(map(str, all_files))
     exact_one_per_strat_class = bool((files_per_class == n_splits).all())
@@ -359,9 +403,11 @@ def validate_group_folds(
         for train_files, test_files in splits:
             if set(train_files) & set(test_files):
                 raise AssertionError(f"Seed {seed}: file nằm ở cả Train và Test.")
-            if set(label_by_file.reindex(pd.Index(test_files)).astype(str)) != set(class_names):
-                raise AssertionError(f"Seed {seed}: một fold Test thiếu nhãn 4 lớp.")
-            if exact_one_per_strat_class:
+            if require_all_test_labels and set(label_by_file.reindex(pd.Index(test_files)).astype(str)) != set(class_names):
+                raise AssertionError(f"Seed {seed}: một fold Test thiếu lớp.")
+            if not require_all_test_labels and set(label_by_file.reindex(pd.Index(train_files)).astype(str)) != set(class_names):
+                raise ValueError(f"Seed {seed}: một fold Train thiếu lớp. Kiểm tra nhóm và số fold.")
+            if require_all_test_labels and exact_one_per_strat_class:
                 expected = sorted(files_per_class.index.astype(str))
                 actual = sorted(strat_by_file.reindex(pd.Index(test_files)).astype(str))
                 if actual != expected:
@@ -382,6 +428,7 @@ def build_group_folds(
     group_col: str = "file_id",
     label_col: str = "label",
     strat_col: str = "class_label",
+    require_all_test_labels: bool = True,
 ) -> dict[str, Any]:
     if fold_source_preference not in {"auto", "manifest", "compute"}:
         raise ValueError("fold_source_preference phải là auto, manifest hoặc compute.")
@@ -394,7 +441,7 @@ def build_group_folds(
     if fold_source_preference != "compute":
         manifest_folds, manifest_note = _load_manifest_folds(
             os.path.join(os.fspath(features_dir), "manifest_with_folds.csv"),
-            seeds, all_files, strat_by_file, strict_manifest_hash,
+            seeds, all_files, strat_by_file, strict_manifest_hash, strat_col,
         )
     if fold_source_preference == "manifest" and manifest_folds is None:
         raise RuntimeError(f"Yêu cầu dùng fold của manifest nhưng: {manifest_note}")
@@ -418,7 +465,7 @@ def build_group_folds(
 
     validate_group_folds(
         folds, all_files, files_per_class, label_by_file, strat_by_file,
-        class_names, n_splits,
+        class_names, n_splits, require_all_test_labels=require_all_test_labels,
     )
 
     fold_audit = pd.DataFrame([
@@ -514,6 +561,7 @@ def _fit_one_fold(
 ):
     """Fit the scaler and MLP on one feature row per training window."""
     import tensorflow as tf
+    from . import models
 
     scaler = StandardScaler()
     x_train = scaler.fit_transform(train_df[list(feature_cols)].to_numpy(dtype=np.float32))
@@ -558,7 +606,7 @@ def run_cross_validation(
     batch_size: int = 32,
     learning_rate: float = 1e-3,
     use_class_weight: bool = False,
-    variant: str = "All 28 features",
+    variant: str | None = None,
     keep_state: bool = False,
     group_col: str = "file_id",
     label_col: str = "label",
@@ -566,6 +614,9 @@ def run_cross_validation(
 ) -> dict[str, Any]:
     """Split by file, fit on train windows, and predict at both levels."""
     import tensorflow as tf
+
+    if variant is None:
+        variant = f"All {len(feature_cols)} features"
 
     rows: list[dict[str, Any]] = []
     window_rows: list[dict[str, Any]] = []
@@ -1032,7 +1083,7 @@ def find_raw_manifest(
 def check_dsp_methods(
     methods: Sequence[str],
     target_fs_hz: float,
-    band_hz: Sequence[float],
+    band_hz: Sequence[float] | None,
     lp_cutoff_hz: float,
     bandpass_order: int,
     lowpass_order: int,
@@ -1058,9 +1109,9 @@ def check_dsp_methods(
 def build_feature_table_for(
     raw_manifest: pd.DataFrame,
     method: str,
-    loader: Callable,
+    loader: Callable | None,
     *,
-    band_hz: Sequence[float],
+    band_hz: Sequence[float] | None,
     window_size: int,
     stride: int,
     warmup_samples: int,
@@ -1069,8 +1120,12 @@ def build_feature_table_for(
     bandpass_order: int,
     lowpass_order: int,
     envelope_method_kwargs: Mapping[str, Mapping[str, Any]],
+    kurtogram_bands: dict | None = None,
     group_col: str = "file_id",
     label_col: str = "label",
+    keep_native_rate: bool = False,
+    envelope_decimation: int = dsp.ENV_DECIM,
+    **feature_kwargs,
 ) -> pd.DataFrame:
     kwargs = cast("dict[str, Any]", dict(envelope_method_kwargs[method]))
     table = features_full.build_full_feature_table(
@@ -1086,6 +1141,10 @@ def build_feature_table_for(
         lowpass_order=lowpass_order,
         envelope_method=method,
         envelope_kwargs=kwargs,
+        kurtogram_bands=kurtogram_bands,
+        keep_native_rate=keep_native_rate,
+        envelope_decimation=envelope_decimation,
+        **feature_kwargs,
     )
     if table.empty:
         raise RuntimeError(f"Không tạo được feature cho method={method}.")
@@ -1101,7 +1160,7 @@ def run_parity_check(
     label_by_file: pd.Series,
     feature_cols: Sequence[str],
     *,
-    band_hz: Sequence[float],
+    band_hz: Sequence[float] | None,
     window_size: int,
     stride: int,
     warmup_samples: int,

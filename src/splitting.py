@@ -49,6 +49,9 @@ def resolve_label_col(feature_df: pd.DataFrame, label_col=None,
             f"features_full.build_full_feature_table() phiên bản mới."
         )
         return fallback
+    raise ValueError(
+        f"Bảng đặc trưng không có cả '{preferred}' lẫn '{fallback}'."
+    )
 
 
 def leave_one_load_out_splits(
@@ -122,10 +125,6 @@ def leave_one_defect_out_splits(
             raise RuntimeError(f"LODO defect={defect_id}: nhóm test bị trộn.")
         splits.append((train_files, test_files))
     return splits
-
-    raise ValueError(
-        f"Bảng đặc trưng không có cả '{preferred}' lẫn '{fallback}'."
-    )
 
 
 def _group_file_labels(df: pd.DataFrame, label_col: str, group_col: str = "file_id") -> pd.DataFrame:
@@ -210,8 +209,9 @@ def add_stratified_group_fold_assignments(
     n_splits: int | None = None,
     label_col: str | None = None,
     group_col: str = "file_id",
+    split_group_col: str | None = None,
 ) -> pd.DataFrame:
-    """Thêm cột fold_seed_<seed>; mọi dòng/cửa sổ của một file nhận cùng fold."""
+    """Assign a fold per recording, optionally keeping bearing/run groups together."""
     result = manifest.copy()
     if group_col not in result.columns:
         if "file_path" not in result.columns:
@@ -230,10 +230,18 @@ def add_stratified_group_fold_assignments(
             raise ValueError("Manifest cần class_label hoặc label + fault_diameter_mils.")
 
     file_meta = _group_file_labels(result, label_col, group_col)
-    class_counts = file_meta[label_col].value_counts()
+    split_groups = file_meta[group_col]
+    if split_group_col is not None and split_group_col != group_col:
+        if split_group_col not in result or result[split_group_col].isna().any():
+            raise ValueError(f"Each recording needs a value in {split_group_col!r}.")
+        group_by_file = _group_file_labels(result, split_group_col, group_col).set_index(group_col)
+        split_groups = file_meta[group_col].map(group_by_file[split_group_col])
+        if split_groups.astype(str).str.strip().eq("").any():
+            raise ValueError(f"{split_group_col!r} contains empty group identifiers.")
+    class_counts = split_groups.groupby(file_meta[label_col]).nunique()
     if class_counts.empty or class_counts.min() < 2:
         raise ValueError(
-            "Không thể tạo stratified group k-fold: mỗi lớp cần ít nhất 2 file."
+            "Không thể tạo stratified group k-fold: mỗi lớp cần ít nhất 2 nhóm độc lập."
         )
     effective_splits = int(class_counts.min() if n_splits is None else n_splits)
     if effective_splits < 2 or effective_splits > int(class_counts.min()):
@@ -251,13 +259,15 @@ def add_stratified_group_fold_assignments(
             n_splits=effective_splits, shuffle=True, random_state=int(seed)
         )
         assignments: dict[str, int] = {}
-        groups = file_meta[group_col].to_numpy()
+        groups = split_groups.to_numpy()
         labels = file_meta[label_col].to_numpy()
         for fold_idx, (_, test_idx) in enumerate(cv.split(file_meta, labels, groups)):
             for file_id in file_meta.iloc[test_idx][group_col]:
                 assignments[str(file_id)] = fold_idx
         if len(assignments) != len(file_meta):
             raise RuntimeError(f"Seed {seed}: một số file không có fold assignment.")
+        if len(set(assignments.values())) != effective_splits:
+            raise ValueError(f"Seed {seed}: có fold rỗng. Kiểm tra các nhóm hoặc giảm số fold.")
         result[fold_col] = result[group_col].map(
             lambda file_id: assignments[str(file_id)]
         ).astype("int64")
@@ -273,11 +283,12 @@ def save_manifest_with_folds(
     n_splits: int | None = None,
     label_col: str | None = None,
     group_col: str = "file_id",
+    split_group_col: str | None = None,
 ) -> tuple[pd.DataFrame, str]:
     """Lưu manifest kèm fold assignments và sidecar SHA-256 của chính nội dung CSV."""
     result = add_stratified_group_fold_assignments(
         manifest, seeds=seeds, n_splits=n_splits,
-        label_col=label_col, group_col=group_col,
+        label_col=label_col, group_col=group_col, split_group_col=split_group_col,
     )
     csv_bytes = result.to_csv(index=False, lineterminator="\n").encode("utf-8")
     digest = hashlib.sha256(csv_bytes).hexdigest()

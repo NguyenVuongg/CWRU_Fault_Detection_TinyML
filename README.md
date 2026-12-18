@@ -7,16 +7,44 @@
 | **Dataset** | CWRU Bearing Data Center, Drive-End, 12 kHz, 4 lớp (`40` file, `4.563` cửa sổ) |
 | **Nền tảng** | Target `STM32F411CEU6` (Cortex-M4F, 512 KB Flash / 128 KB RAM); toolchain `STM32CubeIDE` (ST Edge AI Core v4.1.0 / runtime v12.1.0). Xung nhịp đo, cờ biên dịch và phép đo trực tiếp trên board `[TBD]` |
 | **Phương án so sánh** | **Hybrid**, tham chiếu FFT Hilbert toàn file trên PC, và FFT Hilbert theo block 2048 mẫu mô phỏng bằng Python (gọi tắt **Hilbert Block**; chưa phải firmware MCU) |
-| **Mô hình chính** | MLP `28 → 32 → 16 → 4` trên 28 đặc trưng thủ công (`1.524` tham số, `1.584` MACC) |
-| **Trạng thái** | Notebook DSP 06 đã chạy đủ 40/40 file và MLP đã đánh giá 3 phương pháp trên cùng 10 seed. Kết quả INT8 trên PC ở mục 9.1; phân tích tĩnh và validate host của hai model MLP INT8 trên STM32Cube.AI Studio ở mục 9.2. Hilbert Block vẫn là mô phỏng Python và phép đo firmware trên STM32F411CEU6 còn mở. |
+| **Mô hình chính** | MLP `22 → 32 → 16 → 4` với 22 đặc trưng gộp hài của CWRU 12 kHz. |
+| **Trạng thái** | Hybrid, Hilbert Offline và Hilbert Block dùng chung dải 2000–4000 Hz cho CWRU 12 kHz. Mục 9 ghi kết quả MLP và INT8 của benchmark lịch sử dùng dải 2300–3800 Hz. Hilbert Block là mô phỏng Python trên PC. |
 
 ---
+
+## Chạy các thí nghiệm trên PC
+
+Dùng môi trường Python có các thư viện trong `requirements.txt` và kernel Jupyter. Chạy notebook trong thư mục tương ứng.
+
+| Thí nghiệm | Cấu hình chỉnh sửa | Thứ tự chạy |
+|---|---|---|
+| CWRU 12 kHz | [src/config.py](./src/config.py) | [Manifest](./notebooks/giai_doan_1_tien_xu_ly/01_build_manifest.ipynb), [khảo sát BPF](./notebooks/giai_doan_1_tien_xu_ly/03_choose_bandpass.ipynb), [build feature](./notebooks/giai_doan_1_tien_xu_ly/05_build_feature_table.ipynb), [training](./notebooks/giai_doan_2_model/training_full_mlp_three_methods.ipynb) |
+| CWRU 48 kHz | [src/config_cwru_48khz.py](./src/config_cwru_48khz.py) | [Notebook 01 đến 04](./notebooks_cwru_48khz). Kết quả dải 2.000–4.000 Hz nằm dưới `outputs/band_2000_4000_hz`. |
+| HUST Bearing 51,2 kHz | [src/config_hust_bearing.py](./src/config_hust_bearing.py) | [Notebook 01 đến 04](./notebooks_hust_bearing). Dữ liệu gốc nằm ở `data/HUST_Bearing/HUST bearing dataset`, kết quả dưới `notebooks_hust_bearing/outputs`. |
+
+HUST Bearing dùng 99 tín hiệu ổn định, với các nhãn B, I, IB, IO, N, O và OB. Trường `fs` trong MAT là tần số quay trục. Tần số lấy mẫu 51.200 Hz lấy từ tài liệu bộ dữ liệu. Các hài lỗi dùng hình học theo từng loại ổ và đường kính bước ước lượng. Các file cục bộ dài từ 2,36 đến 10,98 giây, tạo 5.819 cửa sổ đủ mẫu với cấu hình hiện tại. [Bộ dữ liệu HUST](https://data.mendeley.com/datasets/cbv7jyx4p9/3) · [Thông số hình học](https://www.mdpi.com/2079-9292/13/2/375)
+
+Notebook 03 lưu bảng đầy đủ `features_mlp_hybrid.parquet`, bảng đã chọn `features_training_hybrid.parquet` và `training_feature_plan.json`. CWRU 48 kHz dùng 5 Time và 7 Envelope gộp hài. HUST dùng 5 Time và 9 Envelope. [Notebook training CWRU 48 kHz](./notebooks_cwru_48khz/04_training.ipynb) và [notebook training HUST Bearing](./notebooks_hust_bearing/04_training.ipynb) dùng cấu hình MLP của CWRU 12 kHz, với 4 fold phân tầng theo file và 10 seed (42–51). CWRU phân tầng theo loại lỗi và kích thước vết lỗi, HUST theo bảy nhãn gốc. Mỗi scaler và mô hình được fit riêng trên các cửa sổ train của mỗi fold. Notebook 04 lưu dự đoán và bảng điểm theo file và window trong `evaluation_file_cv`, notebook 05 hiển thị lại báo cáo.
+
+### Kết quả phân loại theo file
+
+| Dữ liệu và bộ feature | Giao thức | Accuracy | Macro-F1 |
+|---|---|---:|---:|
+| CWRU 12 kHz ? 22 feature ? Hybrid | 4 fold, 10 seed | 97,50% | 97,91% |
+| CWRU 12 kHz ? 22 feature ? Hilbert Offline | 4 fold, 10 seed | 97,50% | 97,91% |
+| CWRU 12 kHz ? 22 feature ? Hilbert Block | 4 fold, 10 seed | 97,50% | 97,91% |
+| CWRU 48 kHz · 12 feature · Hybrid | 4 fold, 10 seed | 85,00% | 85,98% |
+| HUST 51,2 kHz · 14 feature · Hybrid | 4 fold, 10 seed | 77,27% | 76,42% |
+
+Theo cửa sổ, CWRU 48 kHz đạt 86,54% Accuracy và 88,02% Macro-F1 trên 3.952 cửa sổ. HUST đạt 75,69% Accuracy và 74,72% Macro-F1 trên 5.819 cửa sổ. Điểm là trung bình qua 10 seed.
+
+Khi chia theo file, những bản ghi khác nhau thuộc cùng nhóm lỗi hoặc loại ổ bi có thể nằm trong cả train và test. Dải BPF và bộ feature được khóa từ khảo sát trước khi chạy CV.
 
 ## 1. Tóm tắt
 
 Biến đổi Hilbert qua FFT cho đường bao tham chiếu; notebook cũng mô phỏng Hilbert theo block 2048 mẫu trên PC để so fidelity. Dự án đề xuất một khối giải điều chế envelope **nhân quả, không FFT** cho vi điều khiển; port và đo trên board chưa được thực hiện. Claim "không FFT" chỉ nói về phép tạo envelope Hybrid; FFT vẫn được dùng riêng ở bước trích đặc trưng phổ, bao gồm Order và Envelope:
 
-1. Tín hiệu đi qua BPF **2300-3800 Hz** (tâm ≈ 3050 Hz, gần fs/4).
+1. Tín hiệu CWRU 12 kHz đi qua BPF Hybrid cố định từ 2000 đến 4000 Hz.
 2. Cặp trực giao được tạo bằng **vi phân trung tâm chuẩn hóa**: `I[n] = x[n-1]`, `Q[n] = (x[n] - x[n-2]) / (2·sin ωc)`.
 3. Biên độ tính bằng **Alpha-Max Plus Beta-Min**, không dùng căn bậc hai.
 4. Đường bao qua **LPF 750 Hz** rồi **decimate ×2** (1024 mẫu), sau đó trích 7 đặc trưng envelope cho MLP.
@@ -32,7 +60,7 @@ Biến đổi Hilbert qua FFT cho đường bao tham chiếu; notebook cũng mô
 - **Không FFT trong khối giải điều chế.** Không đệm khối, không số phức, trạng thái chỉ 2 mẫu.
 - **Không sqrt ở nhánh Hybrid.** Biên độ đường bao tính bằng `α·max + β·min`.
 - **Rất rẻ theo cấu trúc.** Khối I/Q cần 1 phép trừ và 1 phép nhân mỗi mẫu. Trễ nhóm là 1 mẫu (≈ 83 µs ở 12 kHz). Độ lệch pha đúng 90° ở mọi tần số.
-- **Hợp với dải cộng hưởng đã chọn.** Tâm dải gần fs/4, nơi bộ vi phân 3 tap gần lý tưởng nhất (mục 4.2).
+- **Chuẩn hóa I/Q theo dải.** Độ lợi của bộ vi phân 3 tap đạt cực đại tại fs/4 = 3000 Hz. Độ lệch trên dải đang dùng được tính ở mục 4.2.
 - **Có đối chứng Hilbert theo block trên PC.** Notebook 06 so sánh Hybrid và mô phỏng Hilbert Block 2048 mẫu, float32 với cùng tham chiếu offline. Đây chưa phải triển khai MCU; chu kỳ DWT, SRAM và Flash vẫn chưa được đo.
 - **Giao thức đánh giá chống rò rỉ.** File là đơn vị chia tập, manifest cố định, stratified group k-fold lặp N seed với cùng tập seed cho mọi phương án (so sánh cặp).
 - **Báo cáo trung thực giới hạn.** Độ nghiêng biên độ, phụ thuộc RPM, phạm vi CWRU, méo biên của Hilbert theo khối đều được nêu và đo, không giấu.
@@ -44,15 +72,15 @@ Biến đổi Hilbert qua FFT cho đường bao tham chiếu; notebook cũng mô
 1. **Lập manifest từ dữ liệu gốc:** kiểm tra nhãn, tải, vị trí cảm biến, số mẫu, sampling rate và RPM; lọc scope rồi lưu manifest kèm SHA-256. Mọi bước tiếp theo dùng metadata đã chốt trong manifest, không tự suy ra lại RPM hay sampling rate.
 2. **Rà miền thời gian:** kiểm tra chất lượng tín hiệu sau resample về 12 kHz (độ dài, biên độ, clipping, đoạn bất thường và transient). Bước này xác nhận dữ liệu dùng được; không tự chọn bandpass từ một file đại diện.
 3. **Rà miền tần số:** notebook 03 khảo sát phổ FFT của các file lỗi 14 mils ở tải 0–3 HP. Mục 4.4 ghi nguồn chọn dải và các file khảo sát có mặt trong Test của benchmark lịch sử.
-4. **Khóa dải thông chung:** dùng **2300–3800 Hz** cho mọi lớp và mức tải để so sánh các nhánh DSP trên cùng vùng cộng hưởng gần fs/4 (mục 4.4).
-5. **Build feature:** resample theo manifest, tính envelope trên toàn file để giữ trạng thái lọc, cắt raw/envelope đồng vị trí sau warm-up, dùng FFT để trích đặc trưng phổ Order và Envelope, rồi tạo 28 đặc trưng (11 Time + 10 Order + 7 Envelope).
+4. **Chọn dải thông.** Cả ba phương pháp dùng dải 2000–4000 Hz, bao cụm năng lượng quan sát trong phổ FFT CWRU 12 kHz.
+5. **Build và chốt feature.** Notebook 05 xuất đủ **26 đặc trưng** gồm 5 Time, 12 Order và 9 Envelope, sau đó khảo sát tương quan và chồng lấn trên train. Danh sách MLP được chốt theo bộ **22 cột gộp hài** gồm 5 Time, 10 Order và 7 Envelope.
 6. **Đo độ trung thực đường bao (PC):** notebook 06 so Hybrid và Hilbert Block 2048 (mô phỏng Python) với tham chiếu Hilbert toàn file theo nhóm chỉ số A (mục 8.1). Đo lag **trước** khi căn chỉnh; Pearson và NRMSE tính **sau** căn chỉnh. Nhóm D tổng hợp từ cùng kết quả.
-7. **So sánh phân loại:** notebook MLP dùng 28 đặc trưng, cùng manifest, cửa sổ, fold/seed cho Hybrid, Hilbert offline và Hilbert Block; kết quả tách biệt với fidelity envelope.
+7. **So sánh phân loại.** Notebook MLP dùng bộ 22 cột gộp hài đã chốt ở notebook 05, với manifest, 4 fold theo file và các seed dùng chung cho Hybrid, Hilbert Offline và Hilbert Block.
 8. **Port MCU (chưa thực hiện):** triển khai hai phương án bằng C trên cùng board; **khớp số học PC vs MCU** trước khi đo chu kỳ và bộ nhớ (mục 8.2).
 
 ```mermaid
 flowchart LR
-    X["x[n] CWRU DE 12 kHz<br/>cửa sổ 2048 mẫu"] --> BPF["BPF 2300-3800 Hz"]
+    X["x[n] CWRU DE 12 kHz"] --> BPF["BPF Hybrid<br/>2000–4000 Hz"]
     BPF --> IQ["I/Q vi phân trung tâm<br/>I = x[n-1]<br/>Q = (x[n]-x[n-2]) / (2 sin wc)"]
     IQ --> AM["Alpha-Max + Beta-Min<br/>không sqrt"]
     AM --> LPF["LPF 750 Hz + decimate x2<br/>1024 mẫu"]
@@ -61,17 +89,17 @@ flowchart LR
     ORFFT --> ORDER["10 đặc trưng Order"]
     ENV --> ENVFFT["FFT phổ envelope"]
     ENVFFT --> ENVFEAT["7 đặc trưng Envelope"]
-    X --> TIME["11 đặc trưng Time"]
-    TIME --> FEAT["Ghép đặc trưng<br/>11 Time + 10 Order + 7 Envelope"]
+    X --> TIME["5 đặc trưng Time"]
+    TIME --> FEAT["Ghép đặc trưng<br/>5 Time + 10 Order + 7 Envelope"]
     ORDER --> FEAT
     ENVFEAT --> FEAT
     FEAT --> MLP["MLP (mô hình chính)"]
     RPM["RPM từ manifest"] -.-> FEAT
 ```
 
-Sơ đồ trên là nhánh Hybrid. Nhánh Hilbert Block thay hai khối "I/Q vi phân" và "Alpha-Max" bằng Hilbert theo block (FFT → mặt nạ giải tích → IFFT → độ lớn) trên cửa sổ 2048 mẫu. Notebook hiện mô phỏng nhánh này bằng Python; các khối lọc/chia mẫu được dùng chung.
+Sơ đồ trên là nhánh Hybrid. Nhánh Hilbert Block thay hai khối "I/Q vi phân" và "Alpha-Max" bằng Hilbert theo block (FFT → mặt nạ giải tích → IFFT → độ lớn) trên cửa sổ 2048 mẫu. Mô phỏng Python dùng cùng bậc BPF và cùng cấu hình LPF/chia mẫu.
 
-### 3.2. Các nhánh so sánh (cùng BPF, LPF, decimate)
+### 3.2. Các nhánh so sánh
 
 | Nhánh | Vai trò | Ghi chú |
 |---|---|---|
@@ -107,13 +135,13 @@ Tham chiếu toàn file không phải chân lý tuyệt đối cho bản triển
 | fs | 12 kHz | Các file Normal 48 kHz được hạ về 12 kHz bằng polyphase (`scipy.signal.resample_poly`) |
 | Warm-up | **2048 mẫu** (170,67 ms) | Bỏ ở đầu mỗi file sau lọc IIR nhân quả để loại quá độ (`WARMUP_SAMPLES = 2048`) |
 | Cửa sổ & stride | **2048 mẫu** (170,67 ms), stride **1024 mẫu** (85,33 ms) | Độ phân giải FFT phổ Order: ≈ 5,86 Hz/bin (`12000 / 2048`) |
-| BPF (dải cộng hưởng) | **2300–3800 Hz**, cố định cho mọi lớp và tải | Butterworth bậc 4 (4 khâu SOS, 20 nhân + 16 cộng/mẫu), causal `sosfilt`. Xem mục 4.4 |
-| ωc | Chế độ `minimax` (`sin ωc = 0,956773`) | Giảm sai lệch tương đối lớn nhất của gain Q trên dải; `center` (`sin ωc = 0,999657`) là đối chứng trong `00_hybrid_testing.ipynb` |
+| BPF (dải cộng hưởng) | 2000–4000 Hz dùng chung | Butterworth bậc 4 (4 khâu SOS, 20 nhân + 16 cộng/mẫu), causal `sosfilt`. Xem mục 4.4 |
+| ωc | Chế độ `minimax` tính `sin ωc` trên dải Hybrid 2000–4000 Hz | Giảm sai lệch tương đối lớn nhất của gain Q trên dải. `center` là đối chứng trong `00_hybrid_testing.ipynb` |
 | Alpha-Max | `α = 0,960433870103`; `β = 0,397824734759` | Tối ưu sai số cực đại (`3,96%` max, `2,41%` mean); cặp MSE `(0,947543636291; 0,392485603)` lưu đối chiếu trong `src.dsp` |
 | LPF | **750 Hz** | Butterworth bậc 2 (1 khâu SOS, 5 nhân + 4 cộng/mẫu), causal `sosfilt`. Giữ tối thiểu hài bậc 3 của BPFI (mục 4.3) |
 | DC blocker | IIR bậc 1, `pole = 0,995` (`H(z) = (1−z⁻¹)/(1−0,995z⁻¹)`) | Bật (`remove_dc = True`) khi build bảng feature (notebook 05); tắt (`remove_dc = False`) khi benchmark fidelity đường bao (notebook 06) |
 | Decimate | **×2** → fs_env = **6 kHz**, **1024 mẫu** (Δf ≈ 5,86 Hz) | Lấy mẫu thưa `1/2` sau LPF 750 Hz (`< 3 kHz` Nyquist); cắt bội số 2 trước decimate |
-| Hilbert Block | Khối **N = 2048 mẫu**, `overlap = 0`, `float32` cho FFT/IFFT | Dùng chung BPF, LPF, DC blocker và decimate. Khối cuối zero-pad đến 2048 và chỉ giữ mẫu thật; `align_delay = False` ở notebook 06, `True` ở notebook 05. Bản MCU dùng CMSIS-DSP v1.17.1 (mục 8.2) |
+| Hilbert Block | Khối **N = 2048 mẫu**, `overlap = 0`, `float32` cho FFT/IFFT | Dùng chung dải BPF với Hilbert Offline. Khối cuối zero-pad đến 2048 và chỉ giữ mẫu thật. `align_delay = False` ở notebook 06, `True` ở notebook 05. Bản MCU dùng CMSIS-DSP v1.17.1 (mục 8.2) |
 
 Biên độ xấp xỉ:
 
@@ -123,15 +151,13 @@ Biên độ xấp xỉ:
 
 ### 4.2. Độ nghiêng biên độ của khối I/Q
 
-Với `x = cos(ωn)`, `Q/I` có biên độ `s = sin ω / sin ωc` và lệch pha đúng 90°. Độ nghiêng `s` là điểm yếu của phương án này. Bảng dưới là **ước lượng giải tích** với ωc `minimax` đã khóa (sin ωc = 0,9568) trên dải 2300-3800 Hz, chưa phải số đo. Với chế độ `center` thì s ≈ 1 tại 3050 Hz.
+Với `x = cos(ωn)`, `Q/I` có biên độ `s = sin ω / sin ωc` và lệch pha đúng 90°. Bảng dưới là **ước lượng giải tích** cho dải 2000–4000 Hz, dùng `minimax` (sin ωc ≈ 0,9330). Ở chế độ `center`, s = 1 tại trung điểm hai mép của dải, 3000 Hz.
 
 | Tần số | s = sinω / sinωc | Độ nghiêng (s − 1) | Image rejection ≈ ((1-s)/(1+s))² |
 |---|---|---|---|
-| 2300 Hz | 0,9758 | −2,4% | 1,5·10⁻⁴ (≈ −38,2 dB) |
-| 3050 Hz | 1,0448 | +4,5% | 4,8·10⁻⁴ (≈ −33,2 dB) |
-| 3800 Hz | 0,9548 | −4,5% | 5,3·10⁻⁴ (≈ −32,7 dB) |
-
-Trong kết quả notebook 06, Peak Amplitude Error trung vị của Hybrid là khoảng +0,19 đến +0,22 dB theo thành phần lỗi (mục 9). Đây phù hợp với độ lệch biên độ nhỏ dự kiến; không diễn giải con số này như đo gain trên MCU.
+| 2000 Hz | 0,9282 | −7,18% | 1,39·10⁻³ (≈ −28,58 dB) |
+| 3000 Hz | 1,0718 | +7,18% | 1,20·10⁻³ (≈ −29,20 dB) |
+| 4000 Hz | 0,9282 | −7,18% | 1,39·10⁻³ (≈ −28,58 dB) |
 
 ### 4.3. Kiểm tra LPF 750 Hz với tần số lỗi
 
@@ -145,17 +171,27 @@ Theo hình học vòng bi Drive-End **SKF 6205-2RS JEM** trong `src/config.py` (
 | **Hài bậc 4 BPFI** | **648,74 Hz** | Sát vùng chuyển tiếp (phụ thuộc độ dốc LPF bậc 2) |
 | **Hài bậc 5 BPFI** | **810,93 Hz** | Ngoài băng (> 750 Hz) |
 
-### 4.4. Cơ sở chọn dải 2300–3800 Hz
+### 4.4. Cơ sở chọn dải thông
 
-**Nguồn của hai mép dải.** Notebook 03 khảo sát trực quan phổ FFT của 12 file lỗi CWRU Drive-End 12 kHz, đường kính 14 mils, gồm IR, OR @6:00 và B ở bốn mức tải 0–3 HP. Dải 2300–3800 Hz được chọn để bao vùng năng lượng cộng hưởng quan sát được gần 3 kHz và dùng chung cho các lớp và tải. Kurtogram là một phương pháp tham khảo để tìm vùng cộng hưởng trước khi lấy đường bao. Hai mép dải là lựa chọn thực nghiệm của dự án. [Notebook 03](./notebooks/giai_doan_1_tien_xu_ly/03_choose_bandpass.ipynb) · [Dữ liệu gốc CWRU](https://engineering.case.edu/bearingdatacenter/12k-drive-end-bearing-fault-data) · [Antoni và Randall (2006)](https://doi.org/10.1016/j.ymssp.2004.09.002)
+Hybrid, Hilbert Offline và Hilbert Block dùng chung dải cố định **2000–4000 Hz** với đầu vào DSP 12 kHz. Bảng đặc trưng và cấu hình triển khai lưu hai mép dải. [Cấu hình CWRU 12 kHz](./src/config.py)
 
-**Cơ sở thiết kế Hybrid.** Với fs = 12 kHz, fs/4 = 3000 Hz là điểm sin(ω) đạt cực đại. Tâm số học của dải là 3050 Hz. Với tỷ số biên độ I/Q là sin(ω)/c, chuẩn hóa minimax c ≈ 0,9568 giảm sai lệch biên độ cực đại trên dải từ khoảng 8,6% xuống 4,5% trong mô hình I/Q lý tưởng. Phép tính này giải thích vì sao dải đã chọn phù hợp với khối sai phân trung tâm. Việc xác định hai mép dải vẫn dựa vào phổ khảo sát. [ChonBandhz.docx, mục 2–4] · [Mã chuẩn hóa minimax](./src/dsp.py#L101)
+**Thử nghiệm Fast Kurtogram trước đây.** Fast Kurtogram tạo các ô ứng viên trên toàn bản ghi DE sau resample. Với mỗi dải hợp lệ, tính phổ đường bao Hilbert sau LPF, khử DC và warm-up. Xếp hạng dải theo họ có ba hài đầu nổi nhất so với nền phổ cục bộ trong BPFI, BPFO và BSF. Tần số mục tiêu lấy từ RPM và hình học ổ bi. Ô có kurtosis cao nhất được dùng khi thiếu RPM, thiếu độ phân giải hoặc các hài chưa đủ nổi bật. [Antoni (2007)](https://doi.org/10.1016/j.ymssp.2005.12.002)
+
+**Ngưỡng băng thông.** Fast Kurtogram dùng lưới nhị phân và tam phân–nhị phân theo Nyquist của tín hiệu đầu vào. Mỗi dải ứng viên phải rộng ít nhất **1.000 Hz** sau khi cắt mép. Mép dưới lấy tối thiểu bằng 300 Hz, tần số cắt thông cao của bước tìm kiếm. Mép trên cách Nyquist ít nhất 20 Hz.
+
+**Rà soát lịch sử ở ngưỡng 200 Hz.** Có **7/40** dải rộng 200–250 Hz, gồm 3 dải 200 Hz và 4 dải 250 Hz. Cả ba dải 200 Hz đều là 300–500 Hz sau khi cắt mép dưới. Với `198@6_1.mat` và `199@6_2.mat`, ô thắng là 250–500 Hz. Với `97_Normal_0.mat`, ô thắng là 0–500 Hz. Khi thử tăng băng thông tối thiểu lên 500 Hz, Fast Kurtogram chọn dải khác cho 7 bản ghi này.
+
+**Kiểm tra tần số lỗi trên phổ đường bao.** Kurtosis chấm mức độ xung của dải. Tần số lặp của xung lỗi được kiểm tra trên phổ đường bao theo RPM. Với `198@6_1.mat`, dải 300–500 Hz có điểm kurtosis 0,5694 ở ô gốc. Khi thử ngưỡng băng thông 500 Hz, dải 5000–5500 Hz được chọn với điểm 0,2060. Trên phổ đường bao Hilbert Offline toàn đoạn sau warm-up, dùng cửa sổ Hann, biên độ đỉnh trong ±3 Hz quanh BPFO (105,87 Hz) lần lượt là `0,000493` và `0,001447`. Đây là đối chiếu trên một bản ghi. Kết quả chẩn đoán phụ thuộc cả độ nổi của các hài so với nền phổ. [Moshrefzadeh và Fasana (2018)](https://doi.org/10.1016/j.ymssp.2017.12.009)
+
+**Khảo sát FFT để chốt dải.** Phổ FFT của 12 file lỗi CWRU Drive-End 12 kHz, đường kính 14 mils, gồm IR, OR @6:00 và B ở tải 0–3 HP, cho thấy cụm năng lượng gần 3 kHz. Dải 2000–4000 Hz bao cụm này và trùng hai mép dải đã chọn trong khảo sát CWRU 48 kHz. [Notebook 03](./notebooks/giai_doan_1_tien_xu_ly/03_choose_bandpass.ipynb) · [Dữ liệu gốc CWRU](https://engineering.case.edu/bearingdatacenter/12k-drive-end-bearing-fault-data)
+
+**Chuẩn hóa nhánh Q của Hybrid.** Trong dải 2000–4000 Hz, sin(ω) nhỏ nhất tại hai mép dải và lớn nhất tại 3000 Hz. Minimax lấy trung điểm của hai giá trị này, cho hệ số c ≈ 0,9330 và độ lệch độ lợi Q tối đa khoảng 7,18% trên dải. [Mã cấu hình và chuẩn hóa minimax](./src/dsp.py)
 
 **Đối chiếu với Test.** Cả 12 file đã xem phổ đều nằm trong manifest đánh giá. Mỗi fold Test của CV lịch sử chứa 3 file trong số này (40/40 fold qua 10 seed), vì vậy kết quả CV lịch sử là kết quả thăm dò đối với lựa chọn BPF. Ngày 26/11/2026, lượt rà soát định tính dùng mật độ phổ công suất ước lượng bằng phương pháp Welch và tổng hợp theo lớp từ các file Train của 4 split bỏ một mức tải (LOLO) và 13 split bỏ một nhóm khuyết tật (LODO). Hồ sơ từng split ghi rõ danh sách Train và Test không giao nhau. Dải giữ cố định trong cả 17 split. Ghi chú rà soát ghi nhận vùng năng lượng rộng của IR, OR và B trong dải. Lượt rà soát diễn ra sau lần chọn ban đầu. Hồ sơ Git `7c293fa:exp_env/out/confirm_20261126/band_review/review_summary.csv`.
 
 **Trạng thái xác nhận.** Nguồn và cách chọn dải đã được ghi lại. Đánh giá dải đã khóa trên Test độc lập vẫn là một mục riêng trong checklist.
 
-**Quy tắc cho đánh giá độc lập.** Với BPF cố định 2300–3800 Hz, khóa cấu hình trước khi mở một tập Test độc lập chưa được dùng để thiết kế. Nếu cần chọn lại dải hoặc hệ số DSP bằng dữ liệu, chọn trong Train của từng fold ngoài hoặc trên một tập thiết kế riêng. Nếu chọn theo điểm phân loại, dùng CV bên trong Train. Lưu danh sách file và cấu hình đã khóa, rồi chỉ áp dụng cấu hình đó khi đánh giá trên Test. [scikit-learn, mục Data leakage](https://scikit-learn.org/stable/common_pitfalls.html#data-leakage) · [Cawley và Talbot (2010)](https://www.jmlr.org/papers/v11/cawley10a.html)
+**Quy tắc cho đánh giá độc lập.** Khóa cấu hình trước khi mở một tập Test độc lập chưa được dùng để thiết kế. Nếu cần chọn lại dải hoặc hệ số DSP bằng dữ liệu, chọn trong Train của từng fold ngoài hoặc trên một tập thiết kế riêng. Nếu chọn theo điểm phân loại, dùng CV bên trong Train. Lưu danh sách file và cấu hình đã khóa, rồi chỉ áp dụng cấu hình đó khi đánh giá trên Test. [scikit-learn, mục Data leakage](https://scikit-learn.org/stable/common_pitfalls.html#data-leakage) · [Cawley và Talbot (2010)](https://www.jmlr.org/papers/v11/cawley10a.html)
 
 ## 5. Dữ liệu và manifest
 
@@ -187,13 +223,15 @@ Manifest chuẩn được tạo từ dữ liệu gốc, lọc theo scope, gắn 
 
 ## 6. Giao thức đánh giá
 
+Notebook 05 khảo sát bảng đầy đủ trên phần train của fold 0, seed chia 42. Benchmark bộ 22 cột gộp hài dùng các fold theo file đã lưu trong manifest. [Luồng notebook hiện tại](#84-đầu-ra-notebook-mlp-ba-phương-pháp)
+
 | Mục | Thiết kế |
 |---|---|
 | **Giao thức** | **Stratified group k-fold, nhóm = `file_id`**: mỗi file được test đúng một lần trong một seed; mọi cửa sổ cùng file ở cùng fold. Phân tầng theo 10 lớp chi tiết, 4 file/lớp; nhãn đánh giá gộp thành 4 lớp và `k = 4` |
-| **Lặp N seed** | Mỗi seed ứng với một cách phân hoạch fold và một khởi tạo MLP. Dùng seed 42–51 (`N = 10`), báo cáo đủ cả 10 lần. Hybrid và Hilbert dùng cùng tập seed/fold để so sánh cặp |
+| **Lặp N seed** | Mỗi seed ứng với một cách phân hoạch fold và một khởi tạo MLP. Benchmark bộ 22 cột dùng seed 42–50 (`N = 9`). Hybrid và Hilbert dùng cùng tập seed/fold để so sánh cặp |
 | **Điều kiện kiểm kê** | Chỉ chạy được khi mỗi lớp có ≥ k file (bảng kiểm kê, mục 5). Nếu có lớp ít file hơn thì giảm k |
 | **Chỉ fit trên Train** | Fit Z-score trên Train. Với đánh giá độc lập, khóa cấu hình DSP (BPF, ωc, α/β) trước khi mở Test. Xem nguồn BPF và giới hạn của CV lịch sử ở mục 4.4. |
-| **Chọn mô hình / early stopping** | Notebook MLP dùng kiến trúc cố định `28 → 32 → 16 → 4`, 40 epoch, không dùng Val và không early stopping; không chọn theo Test |
+| **Chọn mô hình / early stopping** | Notebook MLP dùng kiến trúc `22 → 32 → 16 → 4` và 30 epoch theo cấu hình benchmark. Scaler chỉ fit trên train của từng fold. |
 | **Báo cáo** | **Macro-F1** (chỉ số chính), **Accuracy** (chỉ số phụ) và **confusion matrix**, gộp theo file qua k fold của mỗi seed. Macro-F1 và Accuracy trình bày dưới dạng trung bình ± độ lệch chuẩn qua các lần đánh giá hiện có (N seed × k fold); đây là cách trình bày độ ổn định, không phải metric mới. Bất định chính lấy từ CI bootstrap theo file. Không tính std trên cửa sổ |
 | **Không dùng p-value từ N seed** | Đơn vị độc lập là file; các seed dùng chung file Test nên không độc lập. Bất định theo file lấy từ bootstrap theo file |
 | **Chống ceiling effect** | Lượt quét AWGN lịch sử trên tín hiệu thô dùng các mức 20, 12, 8, 4 và 0 dB. Kết quả tóm tắt ở mục 9. |
@@ -205,17 +243,17 @@ Manifest chuẩn được tạo từ dữ liệu gốc, lọc theo scope, gắn 
 | Phần | Mục đích | Protocol / artifact |
 |---|---|---|
 | **Cell 5 — Huấn luyện/đánh giá theo fold** | So sánh MLP cho Hybrid, Hilbert offline và Hilbert Block | MLP học từ feature theo window; metric chính được gộp theo `file_id`. Mỗi fold giữ toàn bộ file test tách khỏi train. |
-| **Cell 12 — Xuất hai mô hình triển khai** | Huấn luyện và xuất TFLite INT8 cho Hybrid và Hilbert Block | Mỗi nhánh fit scaler và MLP trên toàn bộ bảng đặc trưng tương ứng. Cả hai dùng kiến trúc `28 → 32 → 16 → 4`, 40 epoch và cùng seed. |
+| **Cell 12 — Xuất hai mô hình triển khai** | Huấn luyện và xuất TFLite INT8 cho Hybrid và Hilbert Block | Mỗi nhánh fit scaler và MLP với danh sách cột đã chốt ở notebook 05. Bật `RUN_INT8_EXPORT` khi cần xuất. |
 | **Cell P0 INT8 — đánh giá lượng tử hóa** | Đánh giá Keras Float32, TFLite Float32 và TFLite INT8 | Chạy lại riêng nhánh Hybrid qua cùng file folds; báo cáo cả file-level và window-level. Representative calibration chỉ dùng train files của fold. Cell này không phải cell export final model. |
 
-Trong notebook training, chạy các Cell 1–3 rồi Cell 12 để xuất trực tiếp hai model. Đường dẫn tính từ thư mục kết quả `training_mlp_three_methods/`.
+Sau khi chạy notebook 05, chạy các Cell 1–3 rồi Cell 12 của notebook training để xuất hai model. Đường dẫn tính từ thư mục kết quả `training_mlp_three_methods_merged_22_cv/`. Metadata khai báo dải BPF cố định và các cột đã chọn để bộ tiền xử lý áp dụng.
 
 | Nhánh DSP | Model |
 |---|---|
 | Hybrid | `model_export_int8_revised/mlp_4class_hybrid_standardized_int8.tflite` |
 | Hilbert Block | `model_export_int8_revised/hilbert_block/mlp_4class_hilbert_block_standardized_int8.tflite` |
 
-Mỗi model đi kèm `quantization_config.json` với thứ tự 28 đặc trưng, tham số scaler và lượng tử hóa, cùng thứ tự lớp đầu ra `Normal, IR, OR, B`. Khi suy luận, trích đặc trưng bằng nhánh DSP tương ứng, tính `z = (x - mean) / scale` với scaler cùng thư mục, rồi đưa `clip(rint(z / input_scale + input_zero_point), -128, 127)` dạng INT8 vào model. `deployment_metadata.json` ghi nguồn bảng đặc trưng, cấu hình DSP, cấu hình huấn luyện và mức khớp INT8/Keras trên cửa sổ đã dùng để fit. Dùng file mới để đánh giá khả năng tổng quát hóa của hai model đã xuất.
+Mỗi model đi kèm `quantization_config.json` với thứ tự các đặc trưng được chọn, tham số scaler và lượng tử hóa, cùng thứ tự lớp đầu ra `Normal, IR, OR, B`. Khi suy luận, trích đặc trưng bằng nhánh DSP tương ứng, tính `z = (x - mean) / scale` với scaler cùng thư mục, rồi đưa `clip(rint(z / input_scale + input_zero_point), -128, 127)` dạng INT8 vào model. `deployment_metadata.json` ghi nguồn bảng đặc trưng, cấu hình DSP, cấu hình huấn luyện và mức khớp INT8/Keras trên cửa sổ đã dùng để fit. Dùng file mới để đánh giá khả năng tổng quát hóa của hai model đã xuất.
 
 **Bộ vector kiểm tra số học Hybrid.** Gói ngày 29/11/2026 có 40 cặp đầu vào–đầu ra INT8, lấy cửa sổ hợp lệ đầu tiên của mỗi file CWRU. `x_test` đã áp dụng scaler và lượng tử hóa. `y_test` là đầu ra TFLite của model Hybrid hiện tại. Metadata ghi SHA-256 của model, scaler, feature table và các file trong gói. Các mẫu này đến từ 40 file dùng để fit model triển khai. [Gói NPZ](./notebooks/giai_doan_2_model/outputs/stm32cubeai_preflight/cwru_validation_int8.npz) · [Metadata](./notebooks/giai_doan_2_model/outputs/stm32cubeai_preflight/preflight_results.json) · [Chỉ mục mẫu](./notebooks/giai_doan_2_model/outputs/stm32cubeai_preflight/sample_index.csv)
 
@@ -234,7 +272,7 @@ MLP hiện là classifier tham chiếu cố định để so sánh DSP và tài 
 
 #### A. DSP Fidelity
 
-So Hybrid và Hilbert Block (mô phỏng Python theo cửa sổ, đại diện cho phương án dự kiến port MCU) với tham chiếu Hilbert toàn file trên PC, cùng BPF/LPF, warm-up và trim biên. Đây là benchmark fidelity trên PC; chưa có phép đo từ firmware MCU.
+So Hybrid và Hilbert Block với tham chiếu Hilbert toàn file trên PC, cùng bậc BPF, LPF, warm-up và trim biên. So sánh Hybrid với tham chiếu bao gồm cả khác biệt dải BPF và giải điều chế. Nếu lag chạm biên tìm kiếm, cặp đó vẫn được đánh giá phổ. Thống kê dạng sóng dùng các cặp có lag hợp lệ.
 
 | # | Chỉ số | Định nghĩa | Ghi chú |
 |---|---|---|---|
@@ -306,7 +344,9 @@ Notebook 06 đánh giá fidelity và robustness của đường bao. Kết quả
 
 ### 8.4. Đầu ra notebook MLP ba phương pháp
 
-Notebook đọc ba bảng feature `features_mlp_hybrid`, `features_mlp_hilbert` và `features_mlp_hilbert_block` trong `notebooks/giai_doan_1_tien_xu_ly/outputs/tables/`. Kết quả được ghi vào `notebooks/giai_doan_2_model/outputs/training_mlp_three_methods/`, gồm các bảng chính:
+[Notebook 05](./notebooks/giai_doan_1_tien_xu_ly/05_build_feature_table.ipynb) ghi đủ 26 đặc trưng cho Hybrid, Hilbert Offline và Hilbert Block vào `notebooks/giai_doan_1_tien_xu_ly/outputs/tables/features_26_fixed_band/`. Sau khảo sát train, notebook khóa bảng đầy đủ trong `full_feature_schema.json` và chốt bộ 22 cột gộp hài trong `training_feature_plan.json`. Các bảng dùng để train nằm trong `features_22_fixed_band/`. Khi bảng benchmark gốc đã có, notebook đối chiếu từng giá trị và dùng lại file đã kiểm chứng.
+
+[Notebook training](./notebooks/giai_doan_2_model/training_full_mlp_three_methods.ipynb) xác thực schema, manifest, bảng feature và kế hoạch cột, rồi chạy 4 fold theo file cho từng seed. Kết quả lượt mới được ghi vào `notebooks/giai_doan_2_model/outputs/training_mlp_three_methods_merged_22_cv/`. Báo cáo lịch sử dùng đúng các bảng 22 cột này nằm ở `training_mlp_three_methods_fixed_band_22/`.
 
 | File | Nội dung |
 |---|---|
@@ -326,7 +366,9 @@ Notebook đọc ba bảng feature `features_mlp_hybrid`, `features_mlp_hilbert` 
 
 Các bảng kết quả notebook được lưu cùng notebook; các CSV ở trên được tạo khi chạy notebook.
 
-## 9. Kết quả hiện có trên PC
+## 9. Kết quả lịch sử trên PC
+
+Các số liệu trong mục này đến từ lượt dùng dải chung 2300–3800 Hz cho cả ba phương pháp.
 
 **Bảng 1 — DSP Fidelity trên PC** (nhóm A)
 
@@ -339,7 +381,7 @@ Lag của Hybrid trung bình là +83,3 µs; Hilbert Block là 0 µs. Envelope Sp
 
 Peak Amplitude Error trung vị có dấu của Hybrid: BPFI +0,194 dB, BPFO +0,198 dB, BSF +0,209 dB, FTF +0,217 dB. Với Hilbert Block, các trung vị tương ứng xấp xỉ −0,002, −0,002, −0,001 và 0,000 dB. Số đỉnh hợp lệ là 97 (BPFI), 95 (BPFO), 92 (BSF), 92 (FTF) cho mỗi phương pháp; mỗi bảng được tổng hợp trên nhóm Fault.
 
-Notebook [06_dsp_method_benchmark_three_methods.ipynb](./notebooks/giai_doan_1_tien_xu_ly/06_dsp_method_benchmark_three_methods.ipynb) xử lý thành công **40/40 file, 0 lỗi**. Pearson/NRMSE được tính sau căn chỉnh; lag được đo trước căn chỉnh. Các ngưỡng lọc đỉnh và định nghĩa metric theo mục 8.1.
+Lượt DSP lịch sử xử lý thành công **40/40 file, 0 lỗi**. Notebook 06 hiện so từng phương pháp với tham chiếu Hilbert Offline dùng cùng dải BPF của phương pháp đó. Pearson/NRMSE được tính sau căn chỉnh, lag được đo trước căn chỉnh. Các ngưỡng lọc đỉnh và định nghĩa metric theo mục 8.1. [Notebook 06](./notebooks/giai_doan_1_tien_xu_ly/06_dsp_method_benchmark_three_methods.ipynb)
 
 **Bảng 2 — Ablation DSP:** notebook 06 không triển khai ablation 2×2 I/Q × phép tính độ lớn; không có kết quả định lượng cho phép thử này.
 
@@ -460,13 +502,13 @@ Các notebook PC đã tạo đầu ra thăm dò cho fidelity (40 file) và phân
 | Cổng | Nội dung | Điều kiện đi tiếp |
 |---|---|---|
 | **1 (PC)** | Khóa cấu hình minimax, kiểm tra Hybrid vs FFT Hilbert trên tone và tín hiệu thật; đo nhóm A và D; viết bản Hilbert theo cửa sổ tương ứng Hilbert-MCU | Đạt tiêu chí đã định trước hoặc ghi nhận kết quả âm tính |
-| **2 (PC)** | MLP 28 đặc trưng, Hybrid vs Hilbert (toàn file và theo cửa sổ); group k-fold theo file, N = 10 seed dùng chung; nhóm B | Hoàn thành metric file-level và phân tích sai số |
+| **2 (PC)** | MLP 22 đặc trưng, Hybrid vs Hilbert (toàn file và theo cửa sổ); group k-fold theo file, N = 10 seed dùng chung; nhóm B | Hoàn thành metric file-level và phân tích sai số |
 | **3 (MCU, có điều kiện)** | Port Hybrid và Hilbert-MCU sang C trên cùng board; khớp số học PC vs MCU; đo nhóm C | Khớp số học đạt sai số đã định; nếu không có board thì giới hạn kết luận ở PC |
 
 ## 13. Tiến trình
 
 - [x] Xác nhận thống kê file theo lớp × tải từ manifest cuối
-- [x] Ghi nguồn và cách chọn dải cộng hưởng 2300–3800 Hz (mục 4.4)
+- [x] Ghi quy tắc dải BPF cố định dùng chung cho Hybrid và Hilbert (mục 4.4)
 - [ ] Đánh giá dải đã khóa trên Test độc lập chưa dùng khi thiết kế (mục 4.4)
 - [x] Chốt quy tắc RPM thiếu và provenance trong manifest
 - [x] Chốt nguồn dữ liệu của từng nhóm đặc trưng và cấu hình MLP/epoch trước khi benchmark
@@ -478,6 +520,9 @@ Các notebook PC đã tạo đầu ra thăm dò cho fidelity (40 file) và phân
 - [ ] Đo MCU: part number STM32F4, xung nhịp, toolchain, cờ biên dịch; nếu không có board thì giới hạn kết luận ở PC
 
 ## 14. Trích dẫn
+
+- Antoni, J. (2007). *Fast computation of the kurtogram for the detection of transient faults*. Mechanical Systems and Signal Processing, 21(1), 108–124. [Bài báo gốc](https://doi.org/10.1016/j.ymssp.2005.12.002) · [Mã MATLAB của tác giả](https://www.mathworks.com/matlabcentral/fileexchange/48912-fast-kurtogram)
+- Moshrefzadeh, A. và Fasana, A. (2018). *The Autogram: An effective approach for selecting the optimal demodulation band in rolling element bearings diagnosis*. Mechanical Systems and Signal Processing, 105, 294–318. [Bài báo về giới hạn của Kurtogram trong giải điều chế lỗi vòng bi](https://doi.org/10.1016/j.ymssp.2017.12.009)
 
 - Dữ liệu: Case Western Reserve University Bearing Data Center.
 - Công cụ tham chiếu: `scipy.signal.hilbert` (tham chiếu PC); thư viện FFT trên MCU.

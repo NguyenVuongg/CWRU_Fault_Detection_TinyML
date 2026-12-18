@@ -7,6 +7,7 @@ src/io_utils.py
 
 import re
 from pathlib import Path
+from typing import Callable, Mapping
 import numpy as np
 import pandas as pd
 from scipy.io import loadmat
@@ -32,7 +33,7 @@ FILE_SAMPLE_RATE_OVERRIDES_HZ = {
     # Cảnh báo DURATION_UNEXPECTED_AT_RESOLVED_FS là chủ ý (không bị scope filter loại).
     "97_Normal_0.mat": 48000.0,
 }
-MANIFEST_SCHEMA_VERSION = 4
+MANIFEST_SCHEMA_VERSION = 5
 
 def select_de_key(mat, filepath) -> str:
     """Chọn biến '*_DE_time' thuộc ĐÚNG file này.
@@ -239,6 +240,169 @@ def load_de_signal(filepath: Path):
     return np.asarray(mat[select_de_key(mat, filepath)]).ravel()
 
 
+def load_signal(filepath: Path, signal_key: str | None = None) -> np.ndarray:
+    """Load one vibration channel at its recorded rate.
+
+    For MAT, signal_key is a variable name (default: data or the CWRU DE
+    channel). For CSV it is a column header; a one-column CSV needs no key.
+    NPY expects one vibration vector.
+    """
+    filepath = Path(filepath)
+    suffix = filepath.suffix.lower()
+    if suffix == ".npy":
+        values = np.load(filepath, allow_pickle=False)
+    elif suffix == ".mat":
+        mat = loadmat(str(filepath), variable_names=[signal_key] if signal_key is not None else None)
+        if signal_key is None:
+            signal_key = "data" if "data" in mat else select_de_key(mat, filepath)
+        values = mat[signal_key]
+    elif suffix == ".csv":
+        frame = pd.read_csv(filepath)
+        if signal_key is None and len(frame.columns) == 1:
+            signal_key = frame.columns[0]
+        if signal_key is None:
+            raise ValueError(f"Specify signal_key for the multi-column CSV {filepath}.")
+        values = frame[signal_key].to_numpy()
+    else:
+        raise ValueError(f"Unsupported vibration file format: {filepath}")
+
+    signal = np.asarray(values, dtype=np.float64).squeeze()
+    if signal.ndim != 1 or not len(signal) or not np.isfinite(signal).all():
+        raise ValueError(f"Expected a finite one-dimensional vibration signal in {filepath}.")
+    return signal
+
+
+def prepare_native_manifest(manifest: pd.DataFrame | Path | str) -> pd.DataFrame:
+    """Read or normalize a manifest for a single nominal acquisition rate.
+
+    Required columns: file_path, label, sampling_rate_hz (or
+    resolved_sample_rate_hz). Optional: signal_key, rpm, rpm_source, file_id,
+    class_label and physical_defect_id. CSV paths are relative to the CSV.
+    """
+    if isinstance(manifest, pd.DataFrame):
+        result = manifest.copy()
+        base_dir = Path.cwd()
+    else:
+        manifest_path = Path(manifest).resolve()
+        result = pd.read_csv(
+            manifest_path,
+            dtype={"file_id": str, "label": str, "class_label": str, "physical_defect_id": str},
+        )
+        base_dir = manifest_path.parent
+
+    if "resolved_sample_rate_hz" not in result and "sampling_rate_hz" in result:
+        result["resolved_sample_rate_hz"] = result["sampling_rate_hz"]
+    required = {"file_path", "label", "resolved_sample_rate_hz"}
+    if result.empty or not required.issubset(result):
+        raise ValueError(f"Expected a nonempty manifest with columns {sorted(required)}.")
+    for column in ("file_path", "label"):
+        if result[column].isna().any() or result[column].astype(str).str.strip().eq("").any():
+            raise ValueError(f"Manifest contains missing {column} values.")
+    result["label"] = result["label"].astype(str).str.strip()
+    result["file_path"] = result["file_path"].map(lambda path: str((base_dir / str(path)).resolve()))
+    if result["file_path"].duplicated().any():
+        raise ValueError("The native manifest must contain one row per recording.")
+    if "file_id" not in result:
+        result["file_id"] = result["file_path"].map(lambda path: Path(str(path)).stem)
+    if result["file_id"].isna().any():
+        raise ValueError("Manifest contains missing file_id values.")
+    result["file_id"] = result["file_id"].astype(str).str.strip()
+    if result["file_id"].eq("").any() or result["file_id"].duplicated().any():
+        raise ValueError("Each recording needs a unique, nonempty file_id.")
+    for column, default in {
+        "class_label": result["label"],
+        "physical_defect_id": result["file_id"],
+        "resolved_sample_rate_source": "manifest",
+        "rpm": np.nan,
+        "load_hp": np.nan,
+        "fault_diameter_mils": np.nan,
+    }.items():
+        if column not in result:
+            result[column] = default
+    for column in ("class_label", "physical_defect_id"):
+        if result[column].isna().any() or result[column].astype(str).str.strip().eq("").any():
+            raise ValueError(f"Manifest contains missing {column} values.")
+        result[column] = result[column].astype(str).str.strip()
+
+    rates = pd.to_numeric(result["resolved_sample_rate_hz"], errors="raise").astype(float)
+    if not np.isfinite(rates).all() or (rates <= 0).any() or rates.nunique() != 1:
+        raise ValueError("Use one positive acquisition rate per native experiment.")
+    if "sampling_rate_hz" in result:
+        declared_rates = pd.to_numeric(result["sampling_rate_hz"], errors="raise")
+        if not np.isclose(declared_rates, rates, rtol=0, atol=1e-9).all():
+            raise ValueError("sampling_rate_hz and resolved_sample_rate_hz disagree.")
+    result["resolved_sample_rate_hz"] = rates
+    rpm = pd.to_numeric(result["rpm"], errors="raise").astype(float)
+    if (rpm.notna() & (~np.isfinite(rpm) | (rpm <= 0))).any():
+        raise ValueError("RPM must be positive and finite wherever it is provided.")
+    result["rpm"] = rpm
+    rpm_sources = pd.Series(np.where(rpm.notna(), "manifest", "unavailable"), index=result.index)
+    result["rpm_source"] = result.get("rpm_source", rpm_sources).fillna(rpm_sources)
+    return result
+
+
+def discover_native_manifest(
+    data_root: Path | str,
+    *,
+    sampling_rate_hz: float,
+    file_glob: str | None = None,
+    signal_key: str | None = None,
+    filename_pattern: str | None = None,
+    label_map: Mapping[str, str] | None = None,
+    rpm_key: str | None = None,
+    rpm_scale: float = 1.0,
+    metadata_reader: Callable[[Path], Mapping | None] | None = None,
+) -> pd.DataFrame:
+    """Discover labelled recordings without a dataset-specific loader.
+
+    Labels default to parent folders. A regex matched against the filename
+    stem can supply named fields such as label, rpm or physical_defect_id.
+    rpm_key reads a scalar MAT variable and applies rpm_scale. An optional
+    metadata_reader can override fields or return None to skip a recording.
+    """
+    root = Path(data_root).resolve()
+    if not root.is_dir():
+        raise NotADirectoryError(root)
+    pattern = re.compile(filename_pattern) if filename_pattern is not None else None
+    supported = {".mat", ".npy", ".csv"}
+    labels = label_map or {}
+    rows = []
+    for path in sorted(root.glob(file_glob or "**/*")):
+        if not path.is_file() or (file_glob is None and path.suffix.lower() not in supported):
+            continue
+        fields = {}
+        if pattern is not None:
+            match = pattern.fullmatch(path.stem)
+            if match is None:
+                continue
+            fields = {name: value for name, value in match.groupdict().items() if value is not None}
+        if metadata_reader is not None:
+            extra = metadata_reader(path)
+            if extra is None:
+                continue
+            fields.update(extra)
+        label = fields.get("label", path.parent.name)
+        if rpm_key is not None and "rpm" not in fields and path.suffix.lower() == ".mat":
+            rpm_value = loadmat(str(path), variable_names=[rpm_key]).get(rpm_key)
+            if rpm_value is not None:
+                if np.size(rpm_value) != 1:
+                    raise ValueError(f"{path}: {rpm_key!r} must hold one steady-state speed.")
+                fields["rpm"] = float(np.asarray(rpm_value).item()) * rpm_scale
+                fields["rpm_source"] = f"MAT:{rpm_key}"
+        rows.append({
+            "sampling_rate_hz": sampling_rate_hz,
+            "resolved_sample_rate_source": "dataset configuration",
+            "signal_key": signal_key,
+            **fields,
+            "file_path": str(path),
+            "file_id": fields.get("file_id", path.relative_to(root).as_posix()),
+            "label": labels.get(label, label),
+        })
+    if not rows:
+        raise ValueError(f"No matching recordings in {root}. Check file_glob and filename_pattern.")
+    return prepare_native_manifest(pd.DataFrame(rows))
+
+
 def load_de_signal_resampled(filepath: Path, source_fs_hz, target_fs_hz: float):
     from fractions import Fraction
     from scipy.signal import resample_poly
@@ -360,7 +524,12 @@ def _resolve_sampling_rate_hz(
     return None, "unresolved:duration_does_not_identify_rate", "FS_KHONG_DANG_TIN_CAY"
 
 
-def run_sanity_checks(df: pd.DataFrame) -> pd.DataFrame:
+def run_sanity_checks(df: pd.DataFrame, *, fault_source_fs_hz: float | None = None) -> pd.DataFrame:
+    fault_source_fs_hz = float(
+        cfg.SCOPE["sampling_rate_hz"] if fault_source_fs_hz is None else fault_source_fs_hz
+    )
+    if fault_source_fs_hz not in cfg.CANDIDATE_SAMPLING_RATES_HZ:
+        raise ValueError(f"Unsupported CWRU source rate: {fault_source_fs_hz:g} Hz.")
     df = df.copy()
     warnings_list: list[list[str]] = [[] for _ in range(len(df))]
     resolved_fs_list: list = [None] * len(df)
@@ -432,17 +601,10 @@ def run_sanity_checks(df: pd.DataFrame) -> pd.DataFrame:
         if pd.notna(sensor_location) and sensor_location != target_sensor:
             warnings_list[i].append("NGOAI_PHAM_VI_CAM_BIEN")
 
-        # Scope is based on source evidence by file, not on a sibling-folder heuristic.
-        # Normal DE signals can have mixed source rates (12/24/48 kHz) because they
-        # will be explicitly resampled to the common target rate. Fault files in this
-        # study are scoped to 12 kHz source signals.
+        # The 12 kHz experiment alone accepts 48 kHz Normal as well.
         resolved_fs = resolved_fs_list[i]
-        if label == "Normal":
-            if sensor_location != "DE":
-                pass
-        elif resolved_fs is not None and not np.isclose(
-            float(resolved_fs), float(cfg.SCOPE["sampling_rate_hz"]), rtol=0, atol=1e-6
-        ):
+        allow_normal_48k = label == "Normal" and fault_source_fs_hz == 12000 and resolved_fs == 48000
+        if resolved_fs is not None and resolved_fs != fault_source_fs_hz and not allow_normal_48k:
             warnings_list[i].append("NGOAI_PHAM_VI_TAN_SO_KHAI_BAO")
 
     df["warnings"] = ["; ".join(w) if w else "" for w in warnings_list]
@@ -452,6 +614,7 @@ def run_sanity_checks(df: pd.DataFrame) -> pd.DataFrame:
     df["record_duration_sec"] = record_duration_list
     df["rpm"] = rpm_values
     df["rpm_source"] = rpm_sources
+    df["cwru_fault_source_fs_hz"] = fault_source_fs_hz
     return df
 
 
@@ -515,7 +678,7 @@ def add_physical_defect_id(manifest: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def build_manifest(data_root: Path) -> pd.DataFrame:
+def build_manifest(data_root: Path, *, fault_source_fs_hz: float | None = None) -> pd.DataFrame:
     data_root = Path(data_root).resolve()
     mat_files = sorted(data_root.rglob("*.mat"))
     if not mat_files:
@@ -528,7 +691,7 @@ def build_manifest(data_root: Path) -> pd.DataFrame:
         content = inspect_mat_file(resolved_fp)
         rows.append({"file_path": str(resolved_fp), **meta, **content})
 
-    manifest = run_sanity_checks(pd.DataFrame(rows))
+    manifest = run_sanity_checks(pd.DataFrame(rows), fault_source_fs_hz=fault_source_fs_hz)
     manifest = add_physical_defect_id(manifest)
     manifest["manifest_schema_version"] = MANIFEST_SCHEMA_VERSION
     return manifest

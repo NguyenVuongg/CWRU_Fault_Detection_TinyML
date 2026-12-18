@@ -22,15 +22,13 @@ QUY ƯỚC BENCHMARK:
           bản dùng để đo chi phí phần cứng (RQ1) và đo chất lượng so với
           Hybrid (RQ2). Sai khác của nó so với "hilbert_offline" chỉ đến từ
           hiệu ứng mép khối (xem hilbert_block_envelope()).
-    - Mọi phương pháp dùng CHUNG: bandpass_order, lp_cutoff, lowpass_order và
-    cách khử DC. Xem các hằng BENCHMARK_* và envelope_by_method() —
-    dispatcher DUY NHẤT.
+    - Các phương pháp dùng chung dải BPF, bậc BPF, cấu hình LPF và cách khử DC.
 """
 
 import numpy as np
 from scipy.signal import butter, filtfilt, group_delay, hilbert, lfilter, sos2tf, sosfilt
 
-from .config import ENV_DECIM, LP_CUTOFF_HZ, RESONANCE_BAND_HZ
+from .config import ENV_DECIM, LP_CUTOFF_HZ, RESONANCE_BAND_HZ, SCOPE
 
 # ---------------------------------------------------------------------------
 # Cấu hình dùng CHUNG cho các phương pháp benchmark (RQ2/RQ3).
@@ -39,7 +37,7 @@ from .config import ENV_DECIM, LP_CUTOFF_HZ, RESONANCE_BAND_HZ
 BENCHMARK_BANDPASS_ORDER = 4
 BENCHMARK_LOWPASS_ORDER = 2
 BENCHMARK_LP_CUTOFF_HZ = float(LP_CUTOFF_HZ)  # nguồn duy nhất: config.LP_CUTOFF_HZ
-BENCHMARK_BAND_HZ = tuple(float(v) for v in RESONANCE_BAND_HZ)  # config.RESONANCE_BAND_HZ
+BENCHMARK_BAND_HZ = RESONANCE_BAND_HZ
 
 # ---------------------------------------------------------------------------
 # TÊN PHƯƠNG PHÁP: alias -> tên chuẩn
@@ -51,6 +49,7 @@ ENVELOPE_METHOD_ALIASES = {
     "hilbert": "hilbert_offline",
     "hilbert_mcu": "hilbert_block",
 }
+BENCHMARK_ENVELOPE_METHODS = ("hybrid", "hilbert_offline", "hilbert_block")
 
 # Kích thước khối FFT của bản Hilbert triển khai trên MCU (= cửa sổ đặc trưng).
 HILBERT_BLOCK_SIZE = 2048
@@ -79,18 +78,31 @@ BETA_MIN_MINMAX = 0.397824734759
 ALPHA_MAX_MSE = 0.947543636291      # tối ưu sai số TRUNG BÌNH BÌNH PHƯƠNG
 BETA_MIN_MSE = 0.392485603          # hệ số tối ưu theo tiêu chí MSE
 
-
-def _resolve_band(band):
-    """band=None -> lấy dải cộng hưởng đã chốt ở config (mục 1.2).
-
-    Để mọi hàm envelope có CÙNG một dải mặc định, thay vì mỗi notebook tự
-    truyền một dải rồi so sánh các phương pháp trên những dải khác nhau.
-    """
-    if band is None:
+def hybrid_band_hz(fs: float) -> tuple[float, float]:
+    """Dải BPF mặc định theo tần số DSP, lấy cấu hình khảo sát ở 12 kHz."""
+    fs = float(fs)
+    if not np.isfinite(fs) or fs <= 0.0:
+        raise ValueError(f"fs phải là số dương hữu hạn, nhận {fs!r}.")
+    if fs == SCOPE["sampling_rate_hz"]:
         return BENCHMARK_BAND_HZ
-    if len(band) != 2 or float(band[0]) >= float(band[1]):
-        raise ValueError(f"band phải là (low_hz, high_hz) với low < high, nhận {band!r}.")
-    return band
+    return fs / 6.0, fs / 3.0
+
+
+def resolve_envelope_band(method: str, fs: float, band=None, *, x=None, rpm=None) -> tuple[float, float]:
+    """Use the shared fixed band, or validate an explicitly supplied band.
+
+    The legacy `x` and `rpm` keywords are accepted for existing callers.
+    """
+    method = ENVELOPE_METHOD_ALIASES.get(method, method)
+    if method not in BENCHMARK_ENVELOPE_METHODS:
+        raise ValueError(f"method={method!r} không hợp lệ; chọn {BENCHMARK_ENVELOPE_METHODS}.")
+    if band is None:
+        return hybrid_band_hz(fs)
+    low, high = map(float, band)
+    if not 0.0 < low < high < fs / 2.0:
+        raise ValueError(f"band phải thỏa 0 < low < high < fs/2; band={band!r}, fs={fs}.")
+    return low, high
+
 
 # Chế độ chọn hệ số chuẩn hóa cho nhánh Q của Hybrid.
 # "center" giữ hành vi cũ; "minimax" giảm sai lệch tương đối lớn nhất trên band.
@@ -115,12 +127,9 @@ def hybrid_sin_wc(fs, band=None, q_mode=HYBRID_Q_MODE_DEFAULT, fc_hz=None):
     if q_mode not in HYBRID_Q_MODES:
         raise ValueError(f"q_mode={q_mode!r} không hợp lệ; chọn {HYBRID_Q_MODES}.")
 
-    band = _resolve_band(band)
-    low_hz, high_hz = float(band[0]), float(band[1])
-    if not (0.0 < low_hz < high_hz < fs / 2.0):
-        raise ValueError(f"band phải thỏa 0 < low < high < fs/2; band={band}, fs={fs}.")
-
     if fc_hz is not None:
+        if band is not None:
+            resolve_envelope_band("hybrid", fs, band)
         try:
             fc = float(fc_hz)
         except (TypeError, ValueError) as exc:
@@ -129,9 +138,10 @@ def hybrid_sin_wc(fs, band=None, q_mode=HYBRID_Q_MODE_DEFAULT, fc_hz=None):
             raise ValueError(f"fc_hz phải nằm trong (0, fs/2), nhận {fc_hz!r}.")
         return float(np.sin(2.0 * np.pi * fc / fs))
 
+    low_hz, high_hz = resolve_envelope_band("hybrid", fs, band)
     if q_mode == "center":
         # Giữ nguyên phép tính của mode center để đối chứng với phiên bản cũ.
-        fc = (band[0] + band[1]) / 2.0
+        fc = (low_hz + high_hz) / 2.0
         w_c = 2.0 * np.pi * fc / fs
         return float(np.sin(w_c))
 
@@ -164,8 +174,8 @@ def hybrid_sin_wc(fs, band=None, q_mode=HYBRID_Q_MODE_DEFAULT, fc_hz=None):
 # butter(N, [f1, f2], btype="bandpass") KHÔNG cho bộ lọc bậc N. N là bậc của
 # NGUYÊN MẪU lowpass; phép biến đổi lowpass -> bandpass nhân đôi số cực, nên
 # bậc thực tế là 2N. Kiểm chứng bằng số:
-#     butter(4, [2300, 3800], btype="bandpass", output="sos").shape == (4, 6)
-#     butter(2, 750,          btype="lowpass",  output="sos").shape == (1, 6)
+#     butter(4, hybrid_band_hz(12000), fs=12000, btype="bandpass", output="sos").shape == (4, 6)
+#     butter(2, 750,                   fs=12000, btype="lowpass",  output="sos").shape == (1, 6)
 # Mỗi biquad dạng transposed direct-form II (a0 chuẩn hóa = 1) tốn 5 nhân +
 # 4 cộng/mẫu, nên:
 #     bandpass bậc 4 -> 4 biquad -> 20 nhân + 16 cộng/mẫu
@@ -333,16 +343,17 @@ def hilbert_envelope(x, fs, band=None, bandpass_order=BENCHMARK_BANDPASS_ORDER,
                      lp_cutoff=BENCHMARK_LP_CUTOFF_HZ,
                      lowpass_order=BENCHMARK_LOWPASS_ORDER,
                      remove_dc=True, zero_phase=False, dc_blocker_pole=0.995,
-                     align_delay=True):
+                     align_delay=True, *, rpm=None):
     """[CHỈ THAM CHIẾU OFFLINE — KHÔNG ĐƯA VÀO BẢNG RQ2/RQ3]
 
     scipy.signal.hilbert() là phép biến đổi theo khối, phi nhân quả, chỉ dùng
     làm tham chiếu offline. Mặc định BPF/LPF đều causal sosfilt, cùng cấu hình
-    với Hybrid. Đường bao được trễ một mẫu để cân bằng trễ I/Q của Hybrid.
+    bậc lọc với Hybrid. Khi band=None, BPF dùng dải mặc định theo fs.
+    Đường bao được trễ một mẫu để cân bằng trễ I/Q của Hybrid.
     zero_phase=True chỉ dành cho khảo sát offline riêng, không dùng để so sánh
     trực tiếp trong pipeline chung.
     """
-    band = _resolve_band(band)
+    band = resolve_envelope_band("hilbert_offline", fs, band)
     filtered = bandpass_filter(x, fs, band[0], band[1], order=bandpass_order,
                                zero_phase=zero_phase)
     env = np.abs(np.asarray(hilbert(filtered)))
@@ -422,7 +433,7 @@ def hilbert_block_envelope(x, fs, band=None, bandpass_order=BENCHMARK_BANDPASS_O
                            lowpass_order=BENCHMARK_LOWPASS_ORDER,
                            remove_dc=True, dc_blocker_pole=0.995,
                            align_delay=True, block_size=HILBERT_BLOCK_SIZE,
-                           float32=False):
+                           float32=False, *, rpm=None):
     """FFT-Hilbert THEO KHỐI — bản mô phỏng đúng cách triển khai trên MCU.
 
     Chuỗi xử lý (khớp bản C):
@@ -438,13 +449,14 @@ def hilbert_block_envelope(x, fs, band=None, bandpass_order=BENCHMARK_BANDPASS_O
 
     float32=True: khối FFT/IFFT tính bằng float32 (như MCU). BPF/LPF/DC
     blocker vẫn float64 trong mô phỏng này.
+    band=None: dùng dải mặc định theo fs cho toàn bản ghi trước khi chia khối.
     align_delay: trễ 1 mẫu như hilbert_envelope() để các phương pháp thẳng hàng
     với Hybrid trong bảng đặc trưng; benchmark dạng sóng truyền False.
     """
     block_size = int(block_size)
     if block_size < 8:
         raise ValueError(f"block_size phải >= 8, nhận {block_size}.")
-    band = _resolve_band(band)
+    band = resolve_envelope_band("hilbert_block", fs, band)
     filtered = bandpass_filter(x, fs, band[0], band[1], order=bandpass_order,
                                zero_phase=False)
     env = _hilbert_magnitude_blocks(filtered, block_size, float32=float32)
@@ -482,8 +494,8 @@ def hybrid_envelope(x, fs, band=None, bandpass_order=BENCHMARK_BANDPASS_ORDER,
        thêm 1 mẫu cho CẢ HAI nhánh, nên triển khai được trên MCU (chi phí:
        1 phép trừ + 1 phép nhân hằng số + buffer 3 mẫu).
     -> BẮT BUỘC trễ I đúng 1 mẫu. Nếu để I[n] = x_bp[n], tỉ số trở thành
-       e^{-jw} * j*sin(w)/sin(w_c), tức sai số pha là w TRỌN (không phải
-    w/2): trên dải 2300-3800 Hz sai số pha đạt khoảng 60° ... 120°.
+       e^{-jw} * j*sin(w)/sin(w_c), tức sai số pha là w: 60°–120°
+       trên dải đối chứng [fs/6, fs/3].
 
     ---------------------------------------------------------------------
     GIỚI HẠN CÒN LẠI — PHẢI ghi rõ trong báo cáo
@@ -503,7 +515,7 @@ def hybrid_envelope(x, fs, band=None, bandpass_order=BENCHMARK_BANDPASS_ORDER,
     Mặc định dùng cặp tối ưu sai số tối đa ALPHA_MAX_MINMAX và
     BETA_MIN_MINMAX; cặp tối ưu MSE được giữ để đối chiếu.
     """
-    band = _resolve_band(band)
+    band = resolve_envelope_band("hybrid", fs, band)
     x = np.asarray(x)
     if len(x) < 3: # len(x) < 3 -> không đủ mẫu cho sai phân trung tâm
         raise ValueError(
@@ -538,8 +550,6 @@ def hybrid_envelope(x, fs, band=None, bandpass_order=BENCHMARK_BANDPASS_ORDER,
 # ===========================================================================
 # DISPATCHER DUY NHẤT cho RQ2/RQ3
 # ===========================================================================
-BENCHMARK_ENVELOPE_METHODS = ("hybrid", "hilbert_offline", "hilbert_block")
-
 ENVELOPE_GROUP_DELAY_SAMPLES = {
     "hybrid": 1,                                          # sai phân trung tâm
     "hilbert_offline": 1,                                 # trễ nhân tạo để căn với Hybrid
@@ -583,7 +593,7 @@ def total_causal_delay_samples(method: str, fs, band=None,
                                lp_cutoff=BENCHMARK_LP_CUTOFF_HZ,
                                bandpass_order=BENCHMARK_BANDPASS_ORDER,
                                lowpass_order=BENCHMARK_LOWPASS_ORDER,
-                               mod_freq_hz=0.0):
+                               mod_freq_hz=0.0, *, x=None):
     """Trễ nhóm TỔNG (mẫu) của toàn bộ pipeline envelope nhân quả: BPF +
     khối trực giao + LPF envelope. Dùng số này để
     CĂN CHỈNH (dịch mẫu) khi so đường bao nhân quả với tham chiếu zero-phase
@@ -605,9 +615,9 @@ def total_causal_delay_samples(method: str, fs, band=None,
     thành phần tần số — phần méo pha dư (dispersion) vẫn còn sau khi dịch.
     Với số đo không phụ thuộc mô hình lọc, dùng
     measure_causal_delay_samples() đo trực tiếp trên dữ liệu thật.
+    Với Hilbert, truyền dải đã chọn hoặc toàn bản ghi qua x.
     """
-    method = ENVELOPE_METHOD_ALIASES.get(method, method)
-    band = _resolve_band(band)
+    band = resolve_envelope_band(method, fs, band)
     fc = (band[0] + band[1]) / 2.0
     nyq = fs / 2.0
 
@@ -615,17 +625,11 @@ def total_causal_delay_samples(method: str, fs, band=None,
                     btype="bandpass", output="sos")
     bp_delay = _iir_group_delay_samples(sos_bp, fc, fs)
 
-    if method in BENCHMARK_ENVELOPE_METHODS:
-        block_delay = 1.0           # trễ gom khối N mẫu của hilbert_block KHÔNG tính ở đây
-    else:
-        raise ValueError(
-            f"method='{method}' không hợp lệ. Chọn một trong "
-            f"{BENCHMARK_ENVELOPE_METHODS}."
-        )
-
     sos_lp = butter(lowpass_order, lp_cutoff / nyq, btype="lowpass", output="sos")
     lp_delay = _iir_group_delay_samples(sos_lp, mod_freq_hz, fs)
 
+    # Một mẫu trễ I/Q Hybrid hoặc trễ chủ động của hai nhánh Hilbert.
+    block_delay = 1.0
     return bp_delay + block_delay + lp_delay
 
 
@@ -635,8 +639,8 @@ def measure_causal_delay_samples(x, fs, method: str, band=None,
                                  lowpass_order=BENCHMARK_LOWPASS_ORDER,
                                  warmup_samples=2048, max_lag_samples=100):
     """Đo trễ THỰC (mẫu) bằng cross-correlation giữa đường bao nhân quả của
-    `method` và tham chiếu zero-phase (hilbert_envelope, filtfilt) trên
-    CHÍNH tín hiệu x. Không phụ thuộc mô hình lọc — khuyến nghị dùng số này
+    `method` và tham chiếu Hilbert toàn file có cùng dải BPF nhân quả trên
+    chính tín hiệu x. Không phụ thuộc mô hình lọc — khuyến nghị dùng số này
     (thay vì total_causal_delay_samples) cho hình vẽ/bảng đưa vào báo cáo,
     vì trễ nhóm IIR không phải hằng số theo tần số còn cross-correlation đo
     trực tiếp trên phổ thật của tín hiệu.
@@ -648,7 +652,7 @@ def measure_causal_delay_samples(x, fs, method: str, band=None,
 
     Trả về (best_lag_samples: int, corr_tai_best_lag: float).
     """
-    band = _resolve_band(band)
+    band = resolve_envelope_band(method, fs, band)
     x = np.asarray(x, dtype=np.float64)
 
     n_min = warmup_samples + max_lag_samples + 100
@@ -718,10 +722,8 @@ def envelope_by_method(x, fs, band=None, method="hybrid",
                        lp_cutoff=BENCHMARK_LP_CUTOFF_HZ,
                        bandpass_order=BENCHMARK_BANDPASS_ORDER,
                        lowpass_order=BENCHMARK_LOWPASS_ORDER,
-                       **kwargs):
-    """Chọn Hybrid, FFT-Hilbert toàn file (tham chiếu) hoặc FFT-Hilbert theo khối
-    (bản MCU), cùng BPF/LPF/DC blocker."""
-    band = _resolve_band(band)
+                       *, rpm=None, **kwargs):
+    """Chọn Hybrid, FFT-Hilbert toàn file hoặc FFT-Hilbert theo khối."""
     method = ENVELOPE_METHOD_ALIASES.get(method, method)
 
     if method == "hybrid":
@@ -732,11 +734,11 @@ def envelope_by_method(x, fs, band=None, method="hybrid",
         # Dùng cùng cấu hình lọc với các nhánh còn lại.
         return hilbert_envelope(
             x, fs, band=band, bandpass_order=bandpass_order,
-            lp_cutoff=lp_cutoff, lowpass_order=lowpass_order, **kwargs)
+            lp_cutoff=lp_cutoff, lowpass_order=lowpass_order, rpm=rpm, **kwargs)
     if method == "hilbert_block":
         return hilbert_block_envelope(
             x, fs, band=band, bandpass_order=bandpass_order,
-            lp_cutoff=lp_cutoff, lowpass_order=lowpass_order, **kwargs)
+            lp_cutoff=lp_cutoff, lowpass_order=lowpass_order, rpm=rpm, **kwargs)
 
     raise ValueError(
         f"method='{method}' không hợp lệ. Chọn một trong {BENCHMARK_ENVELOPE_METHODS}."

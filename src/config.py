@@ -23,8 +23,8 @@ NTN_FAULT_DIAMETERS_MILS = {28, 40}
 
 def _validate_rpm(rpm, caller: str) -> float:
     r = float(rpm)
-    if r != r:
-        raise ValueError(f"{caller}: rpm là NaN.")
+    if not np.isfinite(r):
+        raise ValueError(f"{caller}: rpm phải hữu hạn.")
     if r <= 0.0:
         raise ValueError(f"{caller}: rpm phải > 0, nhận {rpm!r}.")
     return r
@@ -137,7 +137,8 @@ DURATION_TOLERANCE_SEC = 3.0
 # ---------------------------------------------------------------------------
 # Envelope + cửa sổ 
 # ---------------------------------------------------------------------------
-RESONANCE_BAND_HZ = (2300.0, 3800.0)
+# Dải BPF chung bao vùng cộng hưởng quan sát được của CWRU Drive-End 12 kHz.
+RESONANCE_BAND_HZ = (2000.0, 4000.0)
 RESONANCE_FC_HZ = (RESONANCE_BAND_HZ[0] + RESONANCE_BAND_HZ[1]) / 2.0
 
 # Ngưỡng lowpass envelope — CHỐT 750 Hz
@@ -153,3 +154,36 @@ ENV_DECIM = 2
 WINDOW_SIZE_ENV = WINDOW_SIZE_RAW // ENV_DECIM
 STRIDE_ENV = STRIDE_RAW // ENV_DECIM
 WARMUP_SAMPLES = WINDOW_SIZE_RAW
+
+CWRU_12_MLP_SETTINGS = {
+    "epochs": 30,
+    "batch_size": 32,
+    "learning_rate": 1e-3,
+    "mlp_kwargs": {"hidden_units": (32, 16), "dropout_rate": 0.1, "l2_reg": 1e-4},
+    "use_class_weight": False,
+}
+
+CWRU_12_MERGED_FEATURE_COLUMNS = (
+    "time_std",
+    "time_rms",
+    "time_peak",
+    "time_kurtosis",
+    "time_skewness",
+    "order_f_rot_h1",
+    "order_f_rot_h2",
+    "order_BSF_h1",
+    "order_f_rot_h3",
+    "order_BPFO_h1",
+    "order_BSF_h2",
+    "order_BPFI_h1",
+    "order_BPFO_h2_and_BSF_h3",
+    "order_BPFO_h3_and_BPFI_h2",
+    "order_BPFI_h3",
+    "envelope_BSF_h1",
+    "envelope_BPFO_h1",
+    "envelope_BSF_h2",
+    "envelope_BPFI_h1",
+    "envelope_BPFO_h2_and_BSF_h3",
+    "envelope_BPFO_h3_and_BPFI_h2",
+    "envelope_BPFI_h3",
+)

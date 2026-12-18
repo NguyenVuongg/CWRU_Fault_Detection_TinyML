@@ -57,6 +57,7 @@ class BenchConfig:
     min_bins_per_target: float = 10.0      # và ≤ f_mục_tiêu / 10
     harmonics: tuple = (1, 2, 3)
     fault_names: tuple = ('BPFO', 'BPFI', 'BSF', 'FTF')
+    allow_unresolved_lag: bool = False    # giữ phép đo phổ nếu lag chạm biên tìm kiếm
 
     def as_dict(self) -> dict:
         d = dict(self.__dict__)
@@ -124,6 +125,10 @@ def classify_fault_type(label: Any, filename: Any = '', meta: Mapping | None = N
 # ----------------------------------------------------------------------------
 # 1. Dạng sóng: lag, căn chỉnh, Pearson, NRMSE
 # ----------------------------------------------------------------------------
+class _LagAtSearchBoundary(ValueError):
+    """Lag không xác định tin cậy trong khoảng tìm kiếm."""
+
+
 def estimate_lag(hybrid: np.ndarray, hilbert: np.ndarray, cfg: BenchConfig) -> int:
     """Lag (mẫu) tối đa hóa tương quan chéo; lag > 0: hybrid[i+lag] ≈ hilbert[i]."""
     lo, hi = cfg.warmup, len(hilbert) - cfg.edge_trim
@@ -136,7 +141,7 @@ def estimate_lag(hybrid: np.ndarray, hilbert: np.ndarray, cfg: BenchConfig) -> i
     m = np.abs(lags) <= cfg.max_lag_samples
     lag = int(lags[m][np.argmax(cc[m])])
     if abs(lag) == cfg.max_lag_samples:
-        raise ValueError(f'Lag chạm biên tìm kiếm ±{cfg.max_lag_samples} mẫu.')
+        raise _LagAtSearchBoundary(f'Lag chạm biên tìm kiếm ±{cfg.max_lag_samples} mẫu.')
     return lag
 
 
@@ -145,7 +150,19 @@ def compare_waveforms(hybrid: ArrayLike, hilbert: ArrayLike, cfg: BenchConfig) -
     hy, hi = _finite_1d(hybrid, 'hybrid'), _finite_1d(hilbert, 'hilbert')
     if hy.size != hi.size:
         raise ValueError('Hybrid và Hilbert phải cùng độ dài.')
-    lag = estimate_lag(hy, hi, cfg)
+    try:
+        lag = estimate_lag(hy, hi, cfg)
+    except _LagAtSearchBoundary:
+        if not cfg.allow_unresolved_lag:
+            raise
+        return {
+            'pearson_after_alignment': np.nan,
+            'nrmse_no_gain_fit_after_alignment': np.nan,
+            'lag_samples_hybrid_vs_hilbert': np.nan,
+            'lag_us_hybrid_vs_hilbert': np.nan,
+            'n_samples_compared': 0,
+            'lag_status': 'search_boundary',
+        }
     i0 = max(cfg.warmup, cfg.warmup - lag)
     i1 = min(len(hi) - cfg.edge_trim, len(hi) - cfg.edge_trim - lag)
     if i1 <= i0:
@@ -157,6 +174,7 @@ def compare_waveforms(hybrid: ArrayLike, hilbert: ArrayLike, cfg: BenchConfig) -
         'lag_samples_hybrid_vs_hilbert': int(lag),
         'lag_us_hybrid_vs_hilbert': samples_to_us(lag, cfg.fs),
         'n_samples_compared': int(a.size),
+        'lag_status': 'ok',
     }
 
 
@@ -358,6 +376,7 @@ def wave_summary(wave: pd.DataFrame, by: list | None = None, method_name: str | 
     g = wave.groupby(by, dropna=False) if by else wave.assign(_all='all').groupby('_all')
     out = pd.DataFrame(g.agg(
         n_files=('case_id', 'nunique'),
+        n_valid_lags=('lag_samples_hybrid_vs_hilbert', 'count'),
         pearson_mean=('pearson_after_alignment', 'mean'),
         pearson_std=('pearson_after_alignment', 'std'),
         pearson_min=('pearson_after_alignment', 'min'),
@@ -365,9 +384,9 @@ def wave_summary(wave: pd.DataFrame, by: list | None = None, method_name: str | 
         nrmse_median=('nrmse_no_gain_fit_after_alignment', 'median'),
         nrmse_std=('nrmse_no_gain_fit_after_alignment', 'std'),
         nrmse_max=('nrmse_no_gain_fit_after_alignment', 'max'),
-        lag_samples_abs_median=('lag_samples_hybrid_vs_hilbert', lambda s: float(np.median(np.abs(s)))),
+        lag_samples_abs_median=('lag_samples_hybrid_vs_hilbert', lambda s: s.abs().median()),
         lag_us_mean=('lag_us_hybrid_vs_hilbert', 'mean'),
-        lag_us_abs_median=('lag_us_hybrid_vs_hilbert', lambda s: float(np.median(np.abs(s)))),
+        lag_us_abs_median=('lag_us_hybrid_vs_hilbert', lambda s: s.abs().median()),
         envspec_nrmse_ref_norm_mean=('envspec_nrmse_ref_norm', 'mean'),
         envspec_nrmse_own_norm_mean=('envspec_nrmse_own_norm', 'mean'),
         envspec_pearson_mean=('envspec_pearson', 'mean'),
@@ -399,6 +418,7 @@ def robustness_table(wave: pd.DataFrame, group_col: str, order: Iterable,
     s = wave_summary(pd.DataFrame(w[w[group_col].isin(order)]), [group_col], method_name=label).set_index(group_col)
     s = pd.DataFrame(s.reindex(order))
     s['n_files'] = s['n_files'].fillna(0).astype(int)
+    s['n_valid_lags'] = s['n_valid_lags'].fillna(0).astype(int)
     s['method'] = label
     s.index.name = group_col
     return s.reset_index()

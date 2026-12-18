@@ -8,7 +8,7 @@ from pathlib import Path
 import pandas as pd
 
 from . import config as cfg
-from . import io_utils, splitting, synthetic
+from . import dsp, features_full, io_utils, splitting, synthetic
 
 MANIFEST_CACHE_REQUIRED_COLUMNS = {
     "file_path",
@@ -31,6 +31,7 @@ MANIFEST_CACHE_REQUIRED_COLUMNS = {
     "resolved_sample_rate_source",
     "record_duration_sec",
     "manifest_schema_version",
+    "cwru_fault_source_fs_hz",
     "physical_defect_id",
 }
 
@@ -134,7 +135,8 @@ def _normalize_manifest_file_paths(manifest: pd.DataFrame) -> pd.DataFrame:
 
 
 def get_manifest(use_synthetic: bool, real_data_root, synthetic_data_root,
-                 output_dir, force_rebuild: bool = False) -> pd.DataFrame:
+                 output_dir, force_rebuild: bool = False, *,
+                 fault_source_fs_hz: float = cfg.SCOPE["sampling_rate_hz"]) -> pd.DataFrame:
     output_dir = Path(output_dir)
     tables_dir = output_dir / "tables"
     tables_dir.mkdir(parents=True, exist_ok=True)
@@ -147,6 +149,11 @@ def get_manifest(use_synthetic: bool, real_data_root, synthetic_data_root,
             manifest = _normalize_manifest_file_paths(manifest)
             if not manifest["file_path"].map(lambda p: isinstance(p, str) and Path(p).exists()).all():
                 raise ValueError("manifest cache chứa file_path không tồn tại.")
+            if not manifest["cwru_fault_source_fs_hz"].eq(fault_source_fs_hz).all():
+                raise ValueError("manifest cache được tạo cho tần số thu CWRU khác.")
+            requested_root = Path(synthetic_data_root if use_synthetic else real_data_root).resolve()
+            if not manifest["file_path"].map(lambda p: requested_root in Path(p).parents).all():
+                raise ValueError("manifest cache thuộc thư mục dữ liệu khác.")
             return manifest
         except ValueError:
             print(
@@ -163,7 +170,7 @@ def get_manifest(use_synthetic: bool, real_data_root, synthetic_data_root,
                 f"real_data_root '{data_root}' không tồn tại."
             )
 
-    manifest = io_utils.build_manifest(data_root)
+    manifest = io_utils.build_manifest(data_root, fault_source_fs_hz=fault_source_fs_hz)
     manifest = _normalize_manifest_file_paths(manifest)
     _validate_manifest_contract(manifest, stage="sanity")
     manifest.to_csv(manifest_path, index=False)
@@ -200,8 +207,7 @@ def _assert_scope_filtered(manifest: pd.DataFrame) -> None:
         raise AssertionError("manifest đã qua apply_scope_filter() nhưng vẫn còn file vi phạm phạm vi")
 
 
-def _assert_feature_contract(feature_df: pd.DataFrame) -> None:
-    from . import features_full
+def _assert_feature_contract(feature_df: pd.DataFrame, expected_count: int | None = None) -> None:
     required_metadata = (
         "file_id",
         "window_idx",
@@ -220,24 +226,22 @@ def _assert_feature_contract(feature_df: pd.DataFrame) -> None:
     if missing_metadata:
         raise AssertionError(f"feature contract sai: bảng đặc trưng thiếu metadata bắt buộc {missing_metadata}.")
 
-    feature_cols = features_full.feature_columns(
-        feature_df,
-        expected_count=features_full.EXPECTED_FEATURE_COUNTS["realized_total"],
-        strict_prefix=True,
-    )
-    if len(feature_cols) != features_full.EXPECTED_FEATURE_COUNTS["realized_total"]:
-        raise AssertionError("feature contract sai: số cột đặc trưng không khớp.")
+    features_full.feature_columns(feature_df, expected_count=expected_count, strict_prefix=True)
 
 
 def run_preprocessing_pipeline(
     *,
     real_data_root: Path,
     output_dir: Path,
-    band_hz: tuple = cfg.RESONANCE_BAND_HZ,
+    band_hz: tuple | None = None,
     lp_cutoff_hz: float,
-    target_fs_hz: float = 12000,
-    window_size: int = 2048,
-    stride: int = 1024,
+    target_fs_hz: float = cfg.SCOPE["sampling_rate_hz"],
+    window_size: int = cfg.WINDOW_SIZE_RAW,
+    stride: int = cfg.STRIDE_RAW,
+    warmup_samples: int | None = None,
+    envelope_decimation: int = cfg.ENV_DECIM,
+    merge_unresolvable: bool = False,
+    fault_source_fs_hz: float = cfg.SCOPE["sampling_rate_hz"],
     envelope_method: str = "hybrid",
     envelope_kwargs: dict | None = None,
     fold_seeds=range(42, 52),
@@ -245,8 +249,11 @@ def run_preprocessing_pipeline(
     use_synthetic: bool = False,
     synthetic_data_root: Path | None = None,
     force_rebuild_manifest: bool = False,
+    save_features: bool = False,
 ):
-    from . import io_utils, features_full
+    """Run a CWRU experiment with its own source scope, folds and feature settings."""
+    if fault_source_fs_hz != target_fs_hz:
+        raise ValueError("CWRU fault recordings must use their acquisition rate for DSP.")
 
     manifest_full = get_manifest(
         use_synthetic=use_synthetic,
@@ -254,10 +261,13 @@ def run_preprocessing_pipeline(
         synthetic_data_root=synthetic_data_root,
         output_dir=output_dir,
         force_rebuild=force_rebuild_manifest,
+        fault_source_fs_hz=fault_source_fs_hz,
     )
     _validate_manifest_contract(manifest_full, stage="sanity")
 
     relevant_rows = manifest_full["label"].isin(cfg.SCOPE["labels"])
+    declared_khz = manifest_full["declared_sample_rate_khz"]
+    relevant_rows &= declared_khz.isna() | declared_khz.eq(fault_source_fs_hz / 1000)
     unknown_fs = manifest_full.loc[
         relevant_rows & manifest_full["resolved_sample_rate_hz"].isna(),
         ["file_path", "label"],
@@ -284,17 +294,101 @@ def run_preprocessing_pipeline(
     if missing:
         raise AssertionError(f"Manifest sau apply_scope_filter() vẫn thiếu cột bắt buộc {missing}.")
 
+    method_options = dict(envelope_kwargs or {})
+    if target_fs_hz != 12000 and dsp.ENVELOPE_METHOD_ALIASES.get(envelope_method, envelope_method) == "hilbert_block":
+        method_options.setdefault("block_size", window_size)
     features_df = features_full.build_full_feature_table(
         manifest,
         band_hz=band_hz,
-        load_de_signal_fn=io_utils.load_de_signal_resampled,
         window_size=window_size,
         stride=stride,
+        warmup_samples=warmup_samples,
         target_fs_hz=target_fs_hz,
         lp_cutoff_hz=lp_cutoff_hz,
         envelope_method=envelope_method,
-        envelope_kwargs=envelope_kwargs,
+        envelope_kwargs=method_options,
+        envelope_decimation=envelope_decimation,
+        merge_unresolvable=merge_unresolvable,
     )
-    _assert_feature_contract(features_df)
+    expected_count = None
+    if not merge_unresolvable:
+        expected_count = features_full.EXPECTED_FEATURE_COUNTS["full_total"]
+    elif target_fs_hz == 12000 and window_size == cfg.WINDOW_SIZE_RAW:
+        expected_count = features_full.EXPECTED_FEATURE_COUNTS["realized_total"]
+    _assert_feature_contract(features_df, expected_count)
+    if save_features:
+        method = dsp.ENVELOPE_METHOD_ALIASES.get(envelope_method, envelope_method)
+        feature_path = Path(output_dir) / "tables" / f"features_mlp_{method}.parquet"
+        features_df.to_parquet(feature_path, index=False)
 
     return manifest, features_df
+
+
+def run_native_preprocessing_pipeline(
+    manifest: pd.DataFrame | Path | str,
+    *,
+    band_hz: tuple[float, float] | None = None,
+    window_size: int = 8192,
+    stride: int | None = None,
+    warmup_samples: int | None = None,
+    lp_cutoff_hz: float = dsp.BENCHMARK_LP_CUTOFF_HZ,
+    envelope_method: str = "hybrid",
+    envelope_kwargs: dict | None = None,
+    envelope_decimation: int = 1,
+    merge_unresolvable: bool = False,
+    geometry: dict | None = None,
+    geometry_by_model: dict[str, dict] | None = None,
+    reference_rpm: float | None = None,
+    signal_loader=None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Survey a labelled dataset at its original rate, with no CWRU scope.
+
+    Accepts the manifest described by io_utils.prepare_native_manifest.
+    Without bearing geometry, uses shaft harmonics when all files have RPM
+    and envelope statistics. Supply a shared geometry or a geometry per bearing
+    model to enable bearing fault orders.
+    By default, keep every configured harmonic in its own feature column.
+    """
+    manifest = io_utils.prepare_native_manifest(manifest)
+    have_rpm = manifest["rpm"].notna().all()
+    if geometry is not None and geometry_by_model is not None:
+        raise ValueError("Choose shared or per-model bearing geometry.")
+    have_geometry = geometry is not None or geometry_by_model is not None
+    if have_geometry and not have_rpm:
+        raise ValueError("Provide RPM for every recording when using bearing geometry.")
+
+    feature_options = {"geometry": geometry}
+    if not have_geometry:
+        feature_options["order_target_names"] = ("f_rot",) if have_rpm else ()
+        feature_options["envelope_target_names"] = ()
+    if reference_rpm is not None:
+        feature_options["reference_rpm"] = cfg._validate_rpm(reference_rpm, "reference_rpm")
+    elif have_rpm:
+        feature_options["reference_rpm"] = float(manifest["rpm"].max())
+
+    method_options = dict(envelope_kwargs or {})
+    if dsp.ENVELOPE_METHOD_ALIASES.get(envelope_method, envelope_method) == "hilbert_block":
+        method_options.setdefault("block_size", window_size)
+    feature_df = features_full.build_full_feature_table(
+        manifest,
+        keep_native_rate=True,
+        band_hz=band_hz,
+        window_size=window_size,
+        stride=window_size // 2 if stride is None else stride,
+        warmup_samples=window_size if warmup_samples is None else warmup_samples,
+        lp_cutoff_hz=lp_cutoff_hz,
+        envelope_method=envelope_method,
+        envelope_kwargs=method_options,
+        envelope_decimation=envelope_decimation,
+        merge_unresolvable=merge_unresolvable,
+        geometry_by_model=geometry_by_model,
+        signal_loader=signal_loader,
+        **feature_options,
+    )
+    if feature_df.empty:
+        raise ValueError("No complete windows after warmup. Check the recording lengths and window settings.")
+    missing_files = sorted(set(manifest["file_id"]) - set(feature_df["file_id"]))
+    if missing_files:
+        raise ValueError(f"Recordings too short for the selected window and warmup: {missing_files[:10]}")
+    _assert_feature_contract(feature_df)
+    return manifest, feature_df

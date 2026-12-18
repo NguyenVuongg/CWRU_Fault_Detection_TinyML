@@ -23,14 +23,14 @@ sự xê dịch RPM nhẹ giữa các tải. Vì vậy mỗi cặp được GỘ
 cố định cho MỌI file và MỌI tải: plan_harmonic_groups() chốt nhóm theo 
 TỈ SỐ hình học (độc lập rpm), không theo rpm của từng file.
 
-    Nhóm B: 12 -> 10 cột      Nhóm C: 9 -> 7 cột      Tổng: 32 -> 28 chiều
+    Nhóm B: 12 -> 10 cột      Nhóm C: 9 -> 7 cột
 """
 
 from functools import lru_cache
 
 import numpy as np
 
-from .config import (bearing_fault_frequencies, NOMINAL_RPM_BY_LOAD,
+from .config import (_validate_rpm, bearing_fault_frequencies, NOMINAL_RPM_BY_LOAD,
                      SKF_6205_GEOMETRY)
 
 MERGE_REFERENCE_RPM = float(max(NOMINAL_RPM_BY_LOAD.values()))
@@ -54,7 +54,7 @@ def amplitude_near_frequency(freqs, mag, target_freq_hz, search_width_hz=3.0):
     return amplitude_near_frequencies(freqs, mag, [target_freq_hz], search_width_hz)
 
 def target_orders(target_names, harmonics=(1, 2, 3), geometry=SKF_6205_GEOMETRY):
-    ratios = bearing_fault_frequencies(60.0, geometry)
+    ratios = {"f_rot": 1.0} if geometry is None else bearing_fault_frequencies(60.0, geometry)
     out = []
     for name in target_names:
         if name not in ratios:
@@ -68,7 +68,7 @@ def target_orders(target_names, harmonics=(1, 2, 3), geometry=SKF_6205_GEOMETRY)
 @lru_cache(maxsize=64)
 def _plan(freq_resolution_hz, target_names, harmonics, geometry_items,
           reference_rpm, warn_factor):
-    geometry = dict(geometry_items)
+    geometry = None if geometry_items is None else dict(geometry_items)
     f_rot = reference_rpm / 60.0
     items = sorted(target_orders(target_names, harmonics, geometry), key=lambda t: t[2])
 
@@ -88,8 +88,9 @@ def plan_harmonic_groups(freq_resolution_hz,
                          target_names=("f_rot", "BPFO", "BPFI", "BSF"),
                          harmonics=(1, 2, 3), geometry=SKF_6205_GEOMETRY,
                          reference_rpm=MERGE_REFERENCE_RPM, warn_factor=1.5):
+    geometry_items = None if geometry is None else tuple(sorted(geometry.items()))
     return _plan(float(freq_resolution_hz), tuple(target_names), tuple(harmonics),
-                 tuple(sorted(geometry.items())), float(reference_rpm),
+                 geometry_items, float(reference_rpm),
                  float(warn_factor))
 
 def _group_key(prefix, group, decl_index):
@@ -102,7 +103,8 @@ def extract_order_features(freqs, mag, rpm, target_names=("f_rot", "BPFO", "BPFI
                            geometry=SKF_6205_GEOMETRY, prefix="order",
                            merge_unresolvable=True,
                            reference_rpm=MERGE_REFERENCE_RPM):
-    fault_freqs = bearing_fault_frequencies(rpm, geometry)
+    fault_freqs = ({"f_rot": _validate_rpm(rpm, "extract_order_features") / 60.0}
+                   if geometry is None else bearing_fault_frequencies(rpm, geometry))
     decl_index = {n: i for i, n in enumerate(target_names)}
     freqs = np.asarray(freqs)
 

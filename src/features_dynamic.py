@@ -21,7 +21,7 @@ from .dsp import hybrid_envelope  # noqa: F401
 
 
 # --- HÀM CHỌN PHƯƠNG PHÁP GIẢI ĐIỀU CHẾ ---
-def apply_envelope_method(window_data, fs, band_hz, method='hybrid',
+def apply_envelope_method(window_data, fs, band_hz=None, method='hybrid',
                           lp_cutoff=dsp.BENCHMARK_LP_CUTOFF_HZ,
                           bandpass_order=dsp.BENCHMARK_BANDPASS_ORDER,
                           lowpass_order=dsp.BENCHMARK_LOWPASS_ORDER, **kwargs):
@@ -32,18 +32,20 @@ def apply_envelope_method(window_data, fs, band_hz, method='hybrid',
 
 
 # --- HÀM TRÍCH XUẤT ĐẶC TRƯNG ĐỘNG (TƯƠNG THÍCH FEATURES_FULL) ---
-def extract_features_dynamic_from_signals(signals_series, band_hz, fs=12000,
+def extract_features_dynamic_from_signals(signals_series, band_hz=None, fs=12000,
                                           rpm=1750, load_hp_series=None,
                                           rpm_series=None,
                                           method='hybrid',
                                           window_size=2048, stride=1024,
                                           warmup_samples=None,
-                                          envelope_kwargs=None):
+                                          envelope_kwargs=None, *,
+                                          envelope_decimation=dsp.ENV_DECIM,
+                                          **feature_kwargs):
     """
     Trích đặc trưng từ các TÍN HIỆU NGUYÊN (chưa cắt cửa sổ), với
     phương pháp giải điều chế được chỉ định.
 
-    SỐ CHIỀU THỰC TẾ LÀ 28 (Nhóm B 12->10, Nhóm C 9->7).
+    Cấu hình CWRU 12 kHz mặc định trích 22 đặc trưng.
     Envelope được tính MỘT LẦN trên toàn bộ tín hiệu rồi mới cắt thành cửa sổ.
     """
     signals_list = [np.asarray(s, dtype=np.float64) for s in signals_series]
@@ -62,9 +64,11 @@ def extract_features_dynamic_from_signals(signals_series, band_hz, fs=12000,
         rpm_list = [float(rpm)] * n_signals
 
     warmup_samples = WARMUP_SAMPLES if warmup_samples is None else int(warmup_samples)
-    if window_size % dsp.ENV_DECIM or stride % dsp.ENV_DECIM:
+    if not isinstance(envelope_decimation, (int, np.integer)) or envelope_decimation < 1:
+        raise ValueError("envelope_decimation must be a positive integer.")
+    if window_size % envelope_decimation or stride % envelope_decimation:
         raise ValueError(
-            f"window_size và stride phải chia hết cho ENV_DECIM={dsp.ENV_DECIM}."
+            f"window_size và stride phải chia hết cho envelope_decimation={envelope_decimation}."
         )
     envelope_kwargs = dict(envelope_kwargs or {})
     dsp_method = dsp.ENVELOPE_METHOD_ALIASES.get(method, method)
@@ -79,9 +83,9 @@ def extract_features_dynamic_from_signals(signals_series, band_hz, fs=12000,
             continue
 
         env_full = apply_envelope_method(sig, fs, band_hz, method,
-                                         **envelope_kwargs)
+                                         rpm=current_rpm, **envelope_kwargs)
         env_full, env_fs = dsp.decimate_envelope(
-            env_full, fs, factor=dsp.ENV_DECIM,
+            env_full, fs, factor=envelope_decimation,
             lp_cutoff=envelope_kwargs.get("lp_cutoff", dsp.BENCHMARK_LP_CUTOFF_HZ),
         )
 
@@ -91,16 +95,14 @@ def extract_features_dynamic_from_signals(signals_series, band_hz, fs=12000,
                 continue
             
             x_window = sig[s0:s0 + window_size]
-            env_start = s0 // dsp.ENV_DECIM
-            env_end = (s0 + window_size) // dsp.ENV_DECIM
+            env_start = s0 // envelope_decimation
+            env_end = (s0 + window_size) // envelope_decimation
             env_window = env_full[env_start:env_end]
 
-            feats = {}
-            feats.update(features_full.extract_time_domain_features(x_window))
-            feats.update(features_full.extract_order_domain_features(
-                x_window, fs=fs, rpm=current_rpm))
-            feats.update(features_full.extract_envelope_features_from_envelope(
-                env_window, fs=env_fs, rpm=current_rpm))
+            feats = features_full.extract_full_feature_vector(
+                x_window, fs=fs, rpm=current_rpm, envelope_window=env_window,
+                envelope_fs=env_fs, **feature_kwargs,
+            )
             
             rows.append({"signal_idx": signal_idx, "window_idx": i,
                          "start_idx": s0, "dsp_method": dsp_method, **feats})
@@ -111,7 +113,7 @@ def extract_features_dynamic_from_signals(signals_series, band_hz, fs=12000,
     return pd.DataFrame(rows)
 
 
-def extract_features_dynamic(windows_series, band_hz, fs=12000, rpm=1750,
+def extract_features_dynamic(windows_series, band_hz=None, fs=12000, rpm=1750,
                               load_hp_series=None, method='hybrid'):
     """
     [DEPRECATED — không dùng cho kết quả RQ trong báo cáo.]
