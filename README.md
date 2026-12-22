@@ -16,15 +16,17 @@
 
 Dùng môi trường Python có các thư viện trong `requirements.txt` và kernel Jupyter. Chạy notebook trong thư mục tương ứng.
 
-| Thí nghiệm | Cấu hình chỉnh sửa | Thứ tự chạy |
-|---|---|---|
-| CWRU 12 kHz | [src/config.py](./src/config.py) | [Manifest](./notebooks/giai_doan_1_tien_xu_ly/01_build_manifest.ipynb), [khảo sát BPF](./notebooks/giai_doan_1_tien_xu_ly/03_choose_bandpass.ipynb), [build feature](./notebooks/giai_doan_1_tien_xu_ly/05_build_feature_table.ipynb), [training](./notebooks/giai_doan_2_model/training_full_mlp_three_methods.ipynb) |
-| CWRU 48 kHz | [src/config_cwru_48khz.py](./src/config_cwru_48khz.py) | [Notebook 01 đến 04](./notebooks_cwru_48khz). Kết quả dải 2.000–4.000 Hz nằm dưới `outputs/band_2000_4000_hz`. |
-| HUST Bearing 51,2 kHz | [src/config_hust_bearing.py](./src/config_hust_bearing.py) | [Notebook 01 đến 04](./notebooks_hust_bearing). Dữ liệu gốc nằm ở `data/HUST_Bearing/HUST bearing dataset`, kết quả dưới `notebooks_hust_bearing/outputs`. |
+| Thí nghiệm | Số đặc trưng khi ưu tiên độ chính xác | Cấu hình chỉnh sửa | Thứ tự chạy |
+|---|---:|---|---|
+| CWRU 12 kHz | 22 | [src/config.py](./src/config.py) | [Manifest](./notebooks/giai_doan_1_tien_xu_ly/01_build_manifest.ipynb), [khảo sát BPF](./notebooks/giai_doan_1_tien_xu_ly/03_choose_bandpass.ipynb), [build feature](./notebooks/giai_doan_1_tien_xu_ly/05_build_feature_table.ipynb), [training](./notebooks/giai_doan_2_model/training_full_mlp_three_methods.ipynb) |
+| CWRU 48 kHz | 22 | [src/config_cwru_48khz.py](./src/config_cwru_48khz.py) | [Notebook 01 đến 04](./notebooks_cwru_48khz). Kết quả dải 2.000–4.000 Hz nằm dưới `outputs/band_2000_4000_hz`. |
+| HUST Bearing 51,2 kHz | 14 | [src/config_hust_bearing.py](./src/config_hust_bearing.py) | [Notebook 01 đến 04](./notebooks_hust_bearing). Dữ liệu gốc nằm ở `data/HUST_Bearing/HUST bearing dataset`, kết quả dưới `notebooks_hust_bearing/outputs`. |
 
 HUST Bearing dùng 99 tín hiệu ổn định, với các nhãn B, I, IB, IO, N, O và OB. Trường `fs` trong MAT là tần số quay trục. Tần số lấy mẫu 51.200 Hz lấy từ tài liệu bộ dữ liệu. Các hài lỗi dùng hình học theo từng loại ổ và đường kính bước ước lượng. Các file cục bộ dài từ 2,36 đến 10,98 giây, tạo 5.819 cửa sổ đủ mẫu với cấu hình hiện tại. [Bộ dữ liệu HUST](https://data.mendeley.com/datasets/cbv7jyx4p9/3) · [Thông số hình học](https://www.mdpi.com/2079-9292/13/2/375)
 
-Notebook 03 lưu bảng đầy đủ `features_mlp_hybrid.parquet`, bảng đã chọn `features_training_hybrid.parquet` và `training_feature_plan.json`. CWRU 48 kHz dùng 5 Time và 7 Envelope gộp hài. HUST dùng 5 Time và 9 Envelope. [Notebook training CWRU 48 kHz](./notebooks_cwru_48khz/04_training.ipynb) và [notebook training HUST Bearing](./notebooks_hust_bearing/04_training.ipynb) dùng cấu hình MLP của CWRU 12 kHz, với 4 fold phân tầng theo file và 10 seed (42–51). CWRU phân tầng theo loại lỗi và kích thước vết lỗi, HUST theo bảy nhãn gốc. Mỗi scaler và mô hình được fit riêng trên các cửa sổ train của mỗi fold. Notebook 04 lưu dự đoán và bảng điểm theo file và window trong `evaluation_file_cv`, notebook 05 hiển thị lại báo cáo.
+Notebook 03 lưu bảng đầy đủ `features_mlp_hybrid.parquet`, bảng đã chọn `features_training_hybrid.parquet` và `training_feature_plan.json`. CWRU 48 kHz dùng 22 cột gồm 5 Time, 10 Order và 7 Envelope sau khi gộp hài. Bộ gọn 9 cột gồm STD, kurtosis và 7 Envelope được đưa vào cùng phép so sánh trên 10 file giữ lại. HUST dùng 5 Time và 9 Envelope. [Cơ sở chọn đặc trưng CWRU 48 kHz](./notebooks_cwru_48khz/feature_selection.md) · [Tài liệu tham khảo BibTeX](./notebooks_cwru_48khz/feature_selection.bib)
+
+[Notebook training CWRU 48 kHz](./notebooks_cwru_48khz/04_training.ipynb) và [notebook training HUST Bearing](./notebooks_hust_bearing/04_training.ipynb) dùng cấu hình MLP của CWRU 12 kHz, với 4 fold phân tầng theo file và 10 seed (42–51). CWRU phân tầng theo loại lỗi và kích thước vết lỗi, HUST theo bảy nhãn gốc. Mỗi scaler và mô hình được fit riêng trên các cửa sổ train của mỗi fold. Notebook 04 lưu bảng điểm CV trong `evaluation_file_cv` và bảng so sánh 22 với 9 cột của CWRU trong `evaluation_feature_holdout`. Notebook 05 tổng hợp các kết quả.
 
 ### Kết quả phân loại theo file
 
@@ -33,12 +35,16 @@ Notebook 03 lưu bảng đầy đủ `features_mlp_hybrid.parquet`, bảng đã 
 | CWRU 12 kHz ? 22 feature ? Hybrid | 4 fold, 10 seed | 97,50% | 97,91% |
 | CWRU 12 kHz ? 22 feature ? Hilbert Offline | 4 fold, 10 seed | 97,50% | 97,91% |
 | CWRU 12 kHz ? 22 feature ? Hilbert Block | 4 fold, 10 seed | 97,50% | 97,91% |
-| CWRU 48 kHz · 12 feature · Hybrid | 4 fold, 10 seed | 85,00% | 85,98% |
+| CWRU 48 kHz · 22 feature · Hybrid | 4 fold, 10 seed | 92,25% | 91,49% |
 | HUST 51,2 kHz · 14 feature · Hybrid | 4 fold, 10 seed | 77,27% | 76,42% |
 
-Theo cửa sổ, CWRU 48 kHz đạt 86,54% Accuracy và 88,02% Macro-F1 trên 3.952 cửa sổ. HUST đạt 75,69% Accuracy và 74,72% Macro-F1 trên 5.819 cửa sổ. Điểm là trung bình qua 10 seed.
+Theo cửa sổ, CWRU 48 kHz đạt 90,75% Accuracy và 90,36% Macro-F1 trên 3.952 cửa sổ. HUST đạt 75,69% Accuracy và 74,72% Macro-F1 trên 5.819 cửa sổ. Điểm là trung bình qua 10 seed.
 
-Khi chia theo file, những bản ghi khác nhau thuộc cùng nhóm lỗi hoặc loại ổ bi có thể nằm trong cả train và test. Dải BPF và bộ feature được khóa từ khảo sát trước khi chạy CV.
+Trên 10 file giữ lại của CWRU 48 kHz, bộ 22 và bộ 9 đều đạt 80,00% Accuracy và 83,75% Macro-F1 theo file. Macro-F1 theo cửa sổ lần lượt là 83,01% và 88,59%. [Bảng so sánh và giới hạn của giao thức](./notebooks_cwru_48khz/feature_selection.md#kết-quả-so-sánh)
+
+Với CWRU 48 kHz và HUST Bearing, `evaluation_file_cv/paper_summary.csv` dùng cùng chỉ tiêu với CWRU 12 kHz. Accuracy, Macro-Precision, Macro-Recall và Macro-F1 được tính riêng cho từng seed ở mức file và cửa sổ, rồi báo trung bình và độ lệch chuẩn. `class_metrics.csv` ghi Precision, Recall, F1 và số lượt dự đoán của từng lớp từ ma trận nhầm lẫn gộp qua seed. Các điểm macro lấy trung bình đều trên 4 lớp của CWRU và 7 lớp của HUST.
+
+Khi chia theo file, những bản ghi thuộc cùng ổ bi có thể nằm trong cả train và test. Với CWRU 48 kHz, 10 file giữ lại nằm ngoài tập phát triển dùng để chọn dải BPF và bộ feature. Kết quả CV bốn fold mô tả hiệu năng trên toàn bộ 40 file sau khi khóa cấu hình.
 
 ## 1. Tóm tắt
 
@@ -228,15 +234,15 @@ Notebook 05 khảo sát bảng đầy đủ trên phần train của fold 0, see
 | Mục | Thiết kế |
 |---|---|
 | **Giao thức** | **Stratified group k-fold, nhóm = `file_id`**: mỗi file được test đúng một lần trong một seed; mọi cửa sổ cùng file ở cùng fold. Phân tầng theo 10 lớp chi tiết, 4 file/lớp; nhãn đánh giá gộp thành 4 lớp và `k = 4` |
-| **Lặp N seed** | Mỗi seed ứng với một cách phân hoạch fold và một khởi tạo MLP. Benchmark bộ 22 cột dùng seed 42–50 (`N = 9`). Hybrid và Hilbert dùng cùng tập seed/fold để so sánh cặp |
+| **Lặp N seed** | Benchmark bộ 22 cột dùng seed 42–51. Ba phương pháp dùng cùng tập seed và cùng fold. Với hai giao thức giữ riêng tải hoặc nhóm khuyết tật, các seed lặp khởi tạo MLP trên các fold cố định |
 | **Điều kiện kiểm kê** | Chỉ chạy được khi mỗi lớp có ≥ k file (bảng kiểm kê, mục 5). Nếu có lớp ít file hơn thì giảm k |
 | **Chỉ fit trên Train** | Fit Z-score trên Train. Với đánh giá độc lập, khóa cấu hình DSP (BPF, ωc, α/β) trước khi mở Test. Xem nguồn BPF và giới hạn của CV lịch sử ở mục 4.4. |
 | **Chọn mô hình / early stopping** | Notebook MLP dùng kiến trúc `22 → 32 → 16 → 4` và 30 epoch theo cấu hình benchmark. Scaler chỉ fit trên train của từng fold. |
-| **Báo cáo** | **Macro-F1** (chỉ số chính), **Accuracy** (chỉ số phụ) và **confusion matrix**, gộp theo file qua k fold của mỗi seed. Macro-F1 và Accuracy trình bày dưới dạng trung bình ± độ lệch chuẩn qua các lần đánh giá hiện có (N seed × k fold); đây là cách trình bày độ ổn định, không phải metric mới. Bất định chính lấy từ CI bootstrap theo file. Không tính std trên cửa sổ |
-| **Không dùng p-value từ N seed** | Đơn vị độc lập là file; các seed dùng chung file Test nên không độc lập. Bất định theo file lấy từ bootstrap theo file |
+| **Báo cáo** | **Macro-F1** mức file là chỉ tiêu chính. Tính Accuracy, Macro-Precision, Macro-Recall và Macro-F1 trên các dự đoán Test gộp qua fold trong từng seed, ở cả mức file và cửa sổ. Báo trung bình và độ lệch chuẩn qua seed. Bảng từng lớp dùng ma trận nhầm lẫn gộp qua seed |
+| **Khoảng tin cậy** | Bootstrap ghép cặp 95% cho chênh lệch mức file giữa Hybrid và từng đối chứng. Lấy mẫu lại các nhóm `physical_defect_id` trong từng lớp, dùng cùng mẫu cho mọi phương pháp và seed. Khoảng này có điều kiện trên các dự đoán đã sinh và các nhóm trong tập đánh giá |
 | **Chống ceiling effect** | Lượt quét AWGN lịch sử trên tín hiệu thô dùng các mức 20, 12, 8, 4 và 0 dB. Kết quả tóm tắt ở mục 9. |
 
-**Giới hạn đã biết của giao thức:** cùng một vòng bi hỏng xuất hiện ở cả 4 mức tải, nên file Test luôn có file "cùng lỗi, khác tải" nằm trong Train. Kết quả chỉ nói về file chưa thấy trong cùng mẫu vật với tải gộp chung, và **không tuyên bố tổng quát hóa qua tải hay qua vòng bi/máy khác**. Notebook đã có một phép khảo sát AWGN theo SNR (mục 9); không suy rộng từ đó thành kiểm định robustness phổ quát.
+Trong `file_cv`, bản ghi từ cùng nhóm khuyết tật có thể nằm ở cả Train và Test. Chọn `EVALUATION_PROTOCOL` trong Cell 2 để chạy thêm `leave_one_load_out` (giữ riêng từng tải 0–3 HP) hoặc `leave_one_defect_out` (giữ riêng từng nhóm khuyết tật). Mỗi file Normal có một mã nhóm bản ghi. Manifest hiện tại chưa xác lập danh tính vòng bi Normal độc lập. Ba giao thức dùng cùng dải thông và bộ đặc trưng đã khóa từ khảo sát trước, nên phạm vi kết luận vẫn là CWRU.
 
 ## 7. Mô hình và export
 
@@ -344,13 +350,19 @@ Notebook 06 đánh giá fidelity và robustness của đường bao. Kết quả
 
 ### 8.4. Đầu ra notebook MLP ba phương pháp
 
-[Notebook 05](./notebooks/giai_doan_1_tien_xu_ly/05_build_feature_table.ipynb) ghi đủ 26 đặc trưng cho Hybrid, Hilbert Offline và Hilbert Block vào `notebooks/giai_doan_1_tien_xu_ly/outputs/tables/features_26_fixed_band/`. Sau khảo sát train, notebook khóa bảng đầy đủ trong `full_feature_schema.json` và chốt bộ 22 cột gộp hài trong `training_feature_plan.json`. Các bảng dùng để train nằm trong `features_22_fixed_band/`. Khi bảng benchmark gốc đã có, notebook đối chiếu từng giá trị và dùng lại file đã kiểm chứng.
+[Notebook 05](./notebooks/giai_doan_1_tien_xu_ly/05_build_feature_table.ipynb) xuất ba bảng **CSV** gồm 26 đặc trưng của Hybrid, Hilbert Offline và Hilbert Block vào `notebooks/giai_doan_1_tien_xu_ly/outputs/tables/features_26_fixed_band_2000_4000_hz/` để khảo sát. Notebook ghi SHA-256 của các CSV trong `full_feature_schema.json` và chốt bộ 22 cột gộp hài trong `training_feature_plan.json`. Ba bảng **Parquet** dùng để train nằm trong `features_22_fixed_band_2000_4000_hz/`. Nếu đã có bảng Parquet cho dải này, notebook đối chiếu từng giá trị rồi dùng lại file khi khớp.
 
-[Notebook training](./notebooks/giai_doan_2_model/training_full_mlp_three_methods.ipynb) xác thực schema, manifest, bảng feature và kế hoạch cột, rồi chạy 4 fold theo file cho từng seed. Kết quả lượt mới được ghi vào `notebooks/giai_doan_2_model/outputs/training_mlp_three_methods_merged_22_cv/`. Báo cáo lịch sử dùng đúng các bảng 22 cột này nằm ở `training_mlp_three_methods_fixed_band_22/`.
+[Notebook training](./notebooks/giai_doan_2_model/training_full_mlp_three_methods.ipynb) xác thực schema, manifest, bảng feature và kế hoạch cột. Với dải 2.000–4.000 Hz, `file_cv` ghi kết quả vào `notebooks/giai_doan_2_model/outputs/training_mlp_three_methods_merged_22_cv_2000_4000_hz/`. Hai giao thức bổ sung dùng cùng tên thư mục với hậu tố giao thức.
 
 | File | Nội dung |
 |---|---|
-| `summary.csv`, `metrics_by_seed.csv` | Accuracy và Macro-F1 mức file, theo phương pháp và seed |
+| `paper_summary.csv` | Accuracy, Macro-Precision, Macro-Recall, Macro-F1 ở mức file và cửa sổ, trung bình và SD qua seed |
+| `summary.csv`, `metrics_by_seed.csv` | Bảng tổng hợp mức file và số liệu từng seed |
+| `summary_window_level.csv`, `metrics_window_level_by_seed.csv` | Bảng tổng hợp mức cửa sổ và số liệu từng seed |
+| `class_metrics.csv` | Precision, Recall, F1 và số mẫu theo lớp, gộp các seed |
+| `paired_file_comparison.csv` | Chênh lệch Hybrid trừ từng đối chứng và khoảng tin cậy 95%, ở mức file |
+| `folds_used.csv`, `fold_protocol_audit.csv` | File test theo seed/fold, tải giữ riêng và nhóm khuyết tật trùng giữa train và test |
+| `results_by_held_out_load.csv` | Chỉ tiêu mức file và cửa sổ theo từng tải trong `leave_one_load_out` |
 | `learning_curves_summary.csv` | Tóm tắt loss/accuracy huấn luyện qua các fold |
 | `predictions_file_level.csv`, `predictions_window_level.csv` | Dự đoán theo file và cửa sổ cho các nhánh DSP |
 | `confusion_matrix_sum_over_seeds.csv` | Confusion matrix tổng hợp |
@@ -364,7 +376,7 @@ Notebook 06 đánh giá fidelity và robustness của đường bao. Kết quả
 | `int8_revised_evaluation/confusion_matrices_int8_comparison.png` | Hình confusion matrix chuẩn hóa, lưu bởi cell plot sau cell P0 |
 | `model_export_int8_revised/` | Model TFLite INT8 của Hybrid và Hilbert Block, kèm scaler, metadata và mẫu calibration riêng cho từng nhánh |
 
-Các bảng kết quả notebook được lưu cùng notebook; các CSV ở trên được tạo khi chạy notebook.
+Các CSV chỉ tiêu dùng tỷ lệ từ 0 đến 1. Khi so sánh kết quả từ các bài báo, ghi rõ số lớp, tập con CWRU, đơn vị chia train/test và đơn vị tính điểm. So sánh trực tiếp các mô hình yêu cầu chạy lại chúng trên cùng dữ liệu và giao thức.
 
 ## 9. Kết quả lịch sử trên PC
 

@@ -223,6 +223,15 @@ def evaluate_experiment(
     window_report = mlp_experiment.summarize_conditions(
         window_predictions, "method", methods, pd.MultiIndex.from_frame(window_keys), class_names,
     )
+    reports_by_level = {"file": report, "window": window_report}
+    paper_summary = pd.concat(
+        [result["summary"].assign(level=level) for level, result in reports_by_level.items()],
+        ignore_index=True,
+    )
+    class_metrics = pd.concat([
+        mlp_experiment.class_report(result["cm"], class_names).assign(level=level)
+        for level, result in reports_by_level.items()
+    ], ignore_index=True)
     recall = mlp_experiment.per_class_recall(predictions, "method", methods, class_names)
     confusion = pd.DataFrame([
         {"method": method, "true_label": actual, "predicted_label": predicted,
@@ -236,6 +245,8 @@ def evaluate_experiment(
         "predictions_window_level": window_predictions,
         "summary": report["summary"],
         "summary_window": window_report["summary"],
+        "paper_summary": paper_summary,
+        "class_metrics": class_metrics,
         "metrics_by_seed": report["per_seed"],
         "metrics_by_seed_window": window_report["per_seed"],
         "recall_by_class": recall,

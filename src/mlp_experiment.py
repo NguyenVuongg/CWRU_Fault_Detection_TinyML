@@ -16,7 +16,7 @@ import re
 import time
 import warnings
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Sequence, cast
+from typing import Any, Callable, Iterable, Literal, Mapping, Sequence, cast
 
 import numpy as np
 import pandas as pd
@@ -39,11 +39,20 @@ def sha256_file(path: str | os.PathLike, chunk_size: int = 1 << 20) -> str:
             digest.update(chunk)
     return digest.hexdigest()
 
-def load_feature_table(features_dir: str | os.PathLike, stem: str) -> tuple[pd.DataFrame, str]:
-    """Prefer Parquet; if CSV and Parquet both exist, require numeric parity."""
+def load_feature_table(
+    features_dir: str | os.PathLike,
+    stem: str,
+    *,
+    table_format: Literal["csv", "parquet"] | None = None,
+) -> tuple[pd.DataFrame, str]:
+    """Use the requested format or check parity and prefer Parquet in auto mode."""
     features_dir = os.fspath(features_dir)
     csv_path = os.path.join(features_dir, stem + ".csv")
     parquet_path = os.path.join(features_dir, stem + ".parquet")
+    if table_format == "csv":
+        return pd.read_csv(csv_path, engine="pyarrow"), csv_path
+    if table_format == "parquet":
+        return pd.read_parquet(parquet_path), parquet_path
     have_csv, have_parquet = os.path.isfile(csv_path), os.path.isfile(parquet_path)
     if not (have_csv or have_parquet):
         raise FileNotFoundError(f"Không có {stem}.csv/.parquet trong {features_dir}")
@@ -82,6 +91,7 @@ def load_and_audit_feature_tables(
     n_splits: int,
     target_fs_hz: float,
     *,
+    table_format: Literal["csv", "parquet"] | None = None,
     band_hz_by_method: Mapping[str, Sequence[float] | None] | None = None,
     group_col: str = "file_id",
     label_col: str = "label",
@@ -104,7 +114,7 @@ def load_and_audit_feature_tables(
     feature_tables: dict[str, pd.DataFrame] = {}
     table_paths: dict[str, str] = {}
     for method in methods:
-        df, path = load_feature_table(features_dir, feature_files[method])
+        df, path = load_feature_table(features_dir, feature_files[method], table_format=table_format)
         required = [group_col, label_col, strat_col, "window_idx", "physical_defect_id"]
         missing = [column for column in required if column not in df.columns]
         if missing:
@@ -227,7 +237,7 @@ def load_and_audit_feature_tables(
             )
 
     meta_cols = [
-        c for c in ["load_hp", "fault_diameter_mils", "rpm", "rpm_source",
+        c for c in ["physical_defect_id", "load_hp", "fault_diameter_mils", "rpm", "rpm_source",
                     "source_sample_rate_hz", "source_sample_rate_source"]
         if c in reference.columns
     ]
@@ -239,7 +249,7 @@ def load_and_audit_feature_tables(
     aggregations.update({c: (c, "first") for c in meta_cols})
     file_meta = reference.groupby(group_col, sort=True).agg(**aggregations).reset_index()
 
-    for col in (label_col, strat_col):
+    for col in (label_col, strat_col, "physical_defect_id"):
         if (reference.groupby(group_col)[col].nunique() != 1).any():
             raise ValueError(f"Có file mang nhiều giá trị {col}.")
 
@@ -768,8 +778,8 @@ def replicate_arrays(
             group.assign(file_id=group["file_id"].astype(str))
             .set_index(key_cols)
         )
-        if by_window and (len(indexed) != len(sample_index) or not indexed.index.is_unique):
-            raise ValueError(f"Bản sao {key}: số cửa sổ không khớp hoặc có cửa sổ trùng.")
+        if len(indexed) != len(sample_index) or not indexed.index.is_unique:
+            raise ValueError(f"Bản sao {key}: số mẫu không khớp hoặc có mẫu trùng.")
         indexed = indexed.reindex(sample_index)
         if bool(indexed["y_true"].isna().any()) or bool(indexed["y_pred"].isna().any()):
             raise ValueError(f"Bản sao {key}: thiếu dự đoán cho một số mẫu.")
@@ -805,19 +815,51 @@ def accuracy_from_cm(confusion: np.ndarray) -> np.ndarray:
         out=np.full_like(denominator, np.nan, dtype=float), where=denominator > 0,
     )
 
-def macro_f1_from_cm(confusion: np.ndarray) -> np.ndarray:
-    """Macro-F1 over every class encoded in the confusion matrix.
-
-    Classes absent from both truth and prediction contribute zero, matching
-    sklearn f1_score(labels=range(n_classes), average='macro', zero_division=0).
-    """
+def class_scores_from_cm(confusion: np.ndarray) -> dict[str, np.ndarray]:
+    """Per-class metrics with sklearn's zero_division=0 convention."""
     confusion = np.asarray(confusion)
     tp = np.diagonal(confusion, axis1=-2, axis2=-1).astype(float)
-    fp = confusion.sum(axis=-2) - tp
-    fn = confusion.sum(axis=-1) - tp
-    denominator = 2 * tp + fp + fn
-    f1 = np.divide(2 * tp, denominator, out=np.zeros_like(tp), where=denominator > 0)
-    return f1.mean(axis=-1)
+    support = confusion.sum(axis=-1)
+    predicted = confusion.sum(axis=-2)
+    return {
+        "precision": np.divide(tp, predicted, out=np.zeros_like(tp), where=predicted > 0),
+        "recall": np.divide(tp, support, out=np.zeros_like(tp), where=support > 0),
+        "f1": np.divide(2 * tp, support + predicted, out=np.zeros_like(tp),
+                        where=(support + predicted) > 0),
+    }
+
+
+def macro_f1_from_cm(confusion: np.ndarray) -> np.ndarray:
+    """Macro-F1 over every class encoded in the confusion matrix."""
+    return class_scores_from_cm(confusion)["f1"].mean(axis=-1)
+
+
+def scores_from_cm(confusion: np.ndarray) -> dict[str, np.ndarray]:
+    return {
+        "accuracy": accuracy_from_cm(confusion),
+        **{f"macro_{name}": values.mean(axis=-1)
+           for name, values in class_scores_from_cm(confusion).items()},
+    }
+
+
+def class_report(
+    confusion_by_method: Mapping[str, np.ndarray],
+    class_names: Sequence[str],
+) -> pd.DataFrame:
+    """Precision, recall, F1 and counts from confusion matrices pooled over seeds."""
+    rows = []
+    for method, confusion in confusion_by_method.items():
+        scores = class_scores_from_cm(confusion)
+        for index, name in enumerate(class_names):
+            rows.append({
+                "method": method, "class": name,
+                "support": int(confusion[index, :].sum()),
+                "n_predicted": int(confusion[:, index].sum()),
+                "n_correct": int(confusion[index, index]),
+                **{metric: values[index] for metric, values in scores.items()},
+            })
+    return pd.DataFrame(rows)
+
 
 def summarize_conditions(
     pred_df: pd.DataFrame,
@@ -839,27 +881,16 @@ def summarize_conditions(
         subset = pred_df[pred_df[cond_col] == condition]
         true_ids, pred_ids, keys = replicate_arrays(subset, all_files, class_names, rep_cols)
         confusion_per_rep = confusion_counts(true_ids, pred_ids, n_classes)
-        accuracy_per_rep = accuracy_from_cm(confusion_per_rep)
-        f1_per_rep = macro_f1_from_cm(confusion_per_rep)
-        replicate_seed = np.asarray([str(key[0]) for key in keys])
-        unique_seeds = np.unique(replicate_seed)
-        accuracy_by_seed = np.asarray([accuracy_per_rep[replicate_seed == seed].mean() for seed in unique_seeds])
-        f1_by_seed = np.asarray([f1_per_rep[replicate_seed == seed].mean() for seed in unique_seeds])
-
-        for seed, accuracy, f1 in zip(unique_seeds, accuracy_by_seed, f1_by_seed):
-            per_seed_rows.append({
-                cond_col: condition, "seed": int(seed),
-                "accuracy": float(accuracy), "macro_f1": float(f1),
-            })
-
+        scores = pd.DataFrame(scores_from_cm(confusion_per_rep))
+        by_seed = scores.groupby([int(key[0]) for key in keys], sort=True).mean()
+        by_seed.index.name = "seed"
+        per_seed_rows.extend(by_seed.reset_index().assign(**{cond_col: condition}).to_dict("records"))
         confusion_matrices[condition] = confusion_per_rep.sum(axis=0)
         summary_rows.append({
             cond_col: condition,
-            "accuracy_mean": float(accuracy_by_seed.mean()),
-            "accuracy_std_seeds": float(accuracy_by_seed.std(ddof=1)) if len(accuracy_by_seed) > 1 else np.nan,
-            "macro_f1_mean": float(f1_by_seed.mean()),
-            "macro_f1_std_seeds": float(f1_by_seed.std(ddof=1)) if len(f1_by_seed) > 1 else np.nan,
-            sample_count_col: len(all_files), "n_seeds": int(len(unique_seeds)),
+            **{f"{name}_mean": value for name, value in by_seed.mean().items()},
+            **{f"{name}_std_seeds": value for name, value in by_seed.std(ddof=1).items()},
+            sample_count_col: len(all_files), "n_seeds": len(by_seed),
         })
 
     return {
@@ -933,15 +964,9 @@ def detailed_metrics_by_seed(
     true_ids, pred_ids, keys = replicate_arrays(
         pred_df[pred_df["method"] == method], all_files, class_names, ("seed",)
     )
-    confusion = confusion_counts(true_ids, pred_ids, len(class_names)).astype(float)
-    true_positive = np.diagonal(confusion, axis1=-2, axis2=-1)
-    support, predicted = confusion.sum(axis=-1), confusion.sum(axis=-2)
-    recall = np.divide(true_positive, support, out=np.zeros_like(true_positive), where=support > 0)
-    precision = np.divide(true_positive, predicted, out=np.zeros_like(true_positive), where=predicted > 0)
-    f1 = np.divide(
-        2 * true_positive, support + predicted,
-        out=np.zeros_like(true_positive), where=(support + predicted) > 0,
-    )
+    confusion = confusion_counts(true_ids, pred_ids, len(class_names))
+    class_scores = class_scores_from_cm(confusion)
+    precision, recall, f1 = (class_scores[name] for name in ("precision", "recall", "f1"))
     accuracy = accuracy_from_cm(confusion)
     rows = []
     for replicate_idx, key in enumerate(keys):
@@ -952,7 +977,7 @@ def detailed_metrics_by_seed(
             "method": method,
             "seed": int(str(key[0])),
             "accuracy": accuracy[replicate_idx],
-            "macro_f1": macro_f1_from_cm(confusion[replicate_idx]),
+            "macro_f1": f1[replicate_idx].mean(),
             "macro_precision": precision[replicate_idx].mean(),
             "balanced_accuracy": recall[replicate_idx].mean(),
             **{f"recall_{name}": recall[replicate_idx, idx] for idx, name in enumerate(class_names)},
